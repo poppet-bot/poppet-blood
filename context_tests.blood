@@ -1,0 +1,75 @@
+namespace poppet
+
+priv fn user_msg(text: str) -> Message {
+    Message { role: .User, payload: StoredMessagePayload { text: text.clone() } }
+}
+
+priv fn assistant_msg(text: str) -> Message {
+    Message { role: .Assistant, payload: StoredMessagePayload { text: text.clone() } }
+}
+
+priv fn tool_exchange(run_id: str, question: str, call_id: str, answer: str) -> Exchange {
+    Exchange {
+        run_id: run_id.clone()
+        messages: [
+            user_msg(question)
+            Message {
+                role: .Assistant
+                payload: StoredMessagePayload {
+                    text: ""
+                    tool_calls: [ToolCallRequest { call_id: call_id.clone(), name: "memory", args_json: "{}" }]
+                }
+            }
+            Message {
+                role: .Tool
+                payload: StoredMessagePayload {
+                    text: "ok"
+                    tool_call_id: .Some(call_id.clone())
+                    tool_name: .Some("memory")
+                }
+            }
+            assistant_msg(answer)
+        ]
+    }
+}
+
+test "validate_exchange accepts valid tool round trip and rejects dangling call" {
+    let valid = tool_exchange("r1", "remember x", "c1", "saved")
+    validate_exchange(valid)?
+
+    let broken = Exchange {
+        run_id: "r2"
+        messages: [
+            user_msg("hi")
+            Message {
+                role: .Assistant
+                payload: StoredMessagePayload {
+                    tool_calls: [ToolCallRequest { call_id: "c1", name: "bash", args_json: "{}" }]
+                }
+            }
+        ]
+    }
+    let res = try { validate_exchange(broken)? }
+    assert res is .Err(.InvalidHistory { .. })
+}
+
+test "assemble_context trims at whole exchange boundaries and fails when active exceeds budget" {
+    let ex1 = Exchange { run_id: "r1", messages: [user_msg("first question"), assistant_msg("first answer")] }
+    let ex2 = tool_exchange("r2", "second question", "c1", "second answer")
+    let active: Vec<Message> = [user_msg("newest question")]
+
+    // Enough room for active + ex2, not ex1.
+    let base = estimate_request_bytes("sys", active.clone(), [])
+    let ex2_sz = exchange_bytes(ex2.clone())
+    let policy = Policy { context_bytes: base + ex2_sz }
+
+    let out = assemble_context("sys", [ex1, ex2], active.clone(), [], policy)?
+    assert out.len() == 5
+    assert out[0].payload.text == "second question"
+    assert out[4].payload.text == "newest question"
+
+    // Too small for active alone -> BudgetExceeded.
+    let tiny = Policy { context_bytes: 16 }
+    let err = try { assemble_context("sys", [], active, [], tiny)? }
+    assert err is .Err(.BudgetExceeded { .. })
+}

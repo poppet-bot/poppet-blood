@@ -1,0 +1,67 @@
+namespace poppet
+
+test "Memory.Local reads soul.md, profile.md, and enforces remember/replace/forget rules" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-mem-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = tmp.path()
+        let db_file = tmp.join("poppet.sqlite")?
+        let soul_file = tmp.join("soul.md")?
+        std.sys.write_text(soul_file, "Be direct and warm.\n")?
+
+        provide { std.sys.Clock.Fixed, Store.Sqlite(move db_file), Memory.Local(data_dir.clone()) } {
+            let policy = Policy {}
+            Memory.apply(.Remember { key: "editor", value: "zed" }, "cli", .None, policy.facts_bytes)?
+
+            // Remember on existing key fails AlreadyExists.
+            let dup = try {
+                Memory.apply(.Remember { key: "editor", value: "vim" }, "cli", .None, policy.facts_bytes)?
+            }
+            assert dup is .Err(.AlreadyExists { .. })
+
+            // Replace updates the fact.
+            Memory.apply(.Replace { key: "editor", value: "helix" }, "cli", .None, policy.facts_bytes)?
+
+            let snap = Memory.snapshot(policy)?
+            assert snap.soul == .Some("Be direct and warm.")
+            assert snap.profile == .None
+            assert snap.facts.len() == 1
+            assert snap.facts[0].key == "editor"
+            assert snap.facts[0].value == "helix"
+
+            let inst = format_instructions(snap)
+            assert inst.contains("Be direct and warm.")
+            assert inst.contains("- editor: helix")
+
+            // Forget removes fact; forgetting again fails NotFound.
+            Memory.apply(.Forget { key: "editor" }, "cli", .None, policy.facts_bytes)?
+            assert Memory.list()?.len() == 0
+            let miss = try {
+                Memory.apply(.Forget { key: "editor" }, "cli", .None, policy.facts_bytes)?
+            }
+            assert miss is .Err(.NotFound { .. })
+        }
+    }
+}
+
+test "Memory.Local rejects oversized soul.md and invalid keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-mem-limit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = tmp.path()
+        let db_file = tmp.join("poppet.sqlite")?
+        let soul_file = tmp.join("soul.md")?
+        std.sys.write_text(soul_file, "0123456789abcdef")?
+
+        provide { std.sys.Clock.Fixed, Store.Sqlite(move db_file), Memory.Local(data_dir.clone()) } {
+            let tight = Policy { soul_bytes: 8 }
+            let snap_res = try { Memory.snapshot(tight)? }
+            assert snap_res is .Err(.BudgetExceeded { .. })
+
+            let bad_key = try {
+                Memory.apply(.Remember { key: "-bad", value: "ok" }, "cli", .None, 8_192)?
+            }
+            assert bad_key is .Err(.InvalidKey { .. })
+        }
+    }
+}

@@ -1,0 +1,152 @@
+namespace poppet
+
+@derive(std.Eq, std.Show)
+pub enum ContextError {
+    InvalidHistory { reason: str }
+    BudgetExceeded { bytes: u64, limit: u64 }
+}
+
+/// Validates a completed exchange: starts with User, ends with Assistant,
+/// and every tool call in an assistant message is paired with its tool result
+/// before any subsequent assistant or user message.
+pub fn validate_exchange(ex: Exchange) fails { ContextError } {
+    if ex.messages.is_empty() {
+        fail ContextError.InvalidHistory { reason: "exchange is empty" }
+    }
+    if !(ex.messages[0].role is .User) {
+        fail ContextError.InvalidHistory { reason: "exchange must begin with a user message" }
+    }
+    let last_idx = ex.messages.len() - 1
+    if !(ex.messages[last_idx].role is .Assistant) {
+        fail ContextError.InvalidHistory { reason: "exchange must end with an assistant message" }
+    }
+
+    let pending: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+
+    for msg in ex.messages {
+        match msg.role {
+            .Assistant => {
+                if pending.len() > 0 {
+                    fail ContextError.InvalidHistory { reason: "assistant message appeared with unresolved tool calls" }
+                }
+                for tc in msg.payload.tool_calls {
+                    if seen.contains(tc.call_id) {
+                        fail ContextError.InvalidHistory { reason: "duplicate tool call id '${tc.call_id}'" }
+                    }
+                    let _ = pending.insert(tc.call_id.clone())
+                    let _ = seen.insert(tc.call_id.clone())
+                }
+            }
+            .Tool => {
+                let .Some(cid) = msg.payload.tool_call_id else {
+                    fail ContextError.InvalidHistory { reason: "tool message missing tool_call_id" }
+                }
+                if !pending.remove(cid) {
+                    fail ContextError.InvalidHistory { reason: "unexpected tool result for call_id '$cid'" }
+                }
+            }
+            .User => {
+                if pending.len() > 0 {
+                    fail ContextError.InvalidHistory { reason: "user message appeared with unresolved tool calls" }
+                }
+            }
+        }
+    }
+
+    if pending.len() > 0 {
+        fail ContextError.InvalidHistory { reason: "exchange ended with unresolved tool calls" }
+    }
+}
+
+pub fn message_bytes(m: Message) -> u64 {
+    let n: u64 = 32 + m.payload.text.len()
+    for tc in m.payload.tool_calls {
+        n += 32 + tc.call_id.len() + tc.name.len() + tc.args_json.len()
+    }
+    if m.payload.tool_call_id is .Some(cid) {
+        n += cid.len()
+    }
+    if m.payload.tool_name is .Some(tname) {
+        n += tname.len()
+    }
+    n
+}
+
+pub fn exchange_bytes(ex: Exchange) -> u64 {
+    let n: u64 = 0
+    for m in ex.messages {
+        n += message_bytes(m)
+    }
+    n
+}
+
+pub fn tools_bytes(tools: Vec<ToolDef>) -> u64 {
+    let n: u64 = 0
+    for t in tools {
+        n += 32 + t.name.len() + t.description.len() + t.parameters_json.len()
+    }
+    n
+}
+
+pub fn estimate_request_bytes(instructions: str, messages: Vec<Message>, tools: Vec<ToolDef>) -> u64 {
+    let total: u64 = 64 + instructions.len() + tools_bytes(tools)
+    for m in messages {
+        total += message_bytes(m)
+    }
+    total
+}
+
+/// Builds the bounded message list for a model turn:
+/// - Validates all completed exchanges.
+/// - Fails BudgetExceeded if instructions + tools + active_messages exceed context_bytes.
+/// - Trims completed history strictly at whole-exchange boundaries from newest backward,
+///   capped at both `policy.history_turns` and `policy.context_bytes`.
+pub fn assemble_context(
+    instructions: str
+    completed: Vec<Exchange>
+    active_messages: Vec<Message>
+    tools: Vec<ToolDef>
+    policy: Policy
+) -> Vec<Message> fails { ContextError } {
+    for ex in completed {
+        validate_exchange(ex)?
+    }
+
+    let base_bytes = estimate_request_bytes(instructions, active_messages, tools)
+    if base_bytes > policy.context_bytes {
+        fail ContextError.BudgetExceeded { bytes: base_bytes, limit: policy.context_bytes }
+    }
+
+    let remaining = policy.context_bytes - base_bytes
+    let kept_indices: Vec<u64> = []
+    let kept_count: u64 = 0
+
+    let idx: u64 = completed.len()
+    while idx > 0 && kept_count < policy.history_turns {
+        idx -= 1
+        let ex_sz = exchange_bytes(completed[idx])
+        if ex_sz <= remaining {
+            remaining -= ex_sz
+            kept_indices.push(idx)
+            kept_count += 1
+        } else {
+            break
+        }
+    }
+
+    // Re-emit kept exchanges in chronological order, followed by active_messages.
+    let out: Vec<Message> = []
+    let k: u64 = kept_indices.len()
+    while k > 0 {
+        k -= 1
+        let ex_i = kept_indices[k]
+        for msg in completed[ex_i].messages {
+            out.push(msg.clone())
+        }
+    }
+    for msg in active_messages {
+        out.push(msg.clone())
+    }
+    out
+}

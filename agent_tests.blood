@@ -1,0 +1,322 @@
+namespace poppet
+
+test "OpenAI request encoding and response decoding round-trip with tool calls" {
+    let req = ModelRequest {
+        model: "gpt-4.1-mini"
+        instructions: "You are Poppet."
+        messages: [
+            Message { role: .User, payload: StoredMessagePayload { text: "save my city" } }
+        ]
+        tools: builtin_tool_defs(true)
+        max_output_tokens: 512
+        timeout_ms: 30_000
+    }
+    let encoded = encode_openai_request(req)
+    assert encoded.contains(r#""model":"gpt-4.1-mini""#)
+    assert encoded.contains(r#""role":"system""#)
+    assert encoded.contains(r#""name":"memory""#)
+    assert encoded.contains(r#""name":"bash""#)
+
+    let raw_resp = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_abc","type":"function","function":{"name":"memory","arguments":"{\"action\":\"remember\",\"key\":\"city\",\"value\":\"London\"}"}}]}}],"usage":{"prompt_tokens":42,"completion_tokens":19}}"#
+    let decoded = decode_openai_response(raw_resp)?
+    assert decoded.finish_reason == "tool_calls"
+    assert decoded.text == ""
+    assert decoded.tool_calls.len() == 1
+    assert decoded.tool_calls[0].call_id == "call_abc"
+    assert decoded.tool_calls[0].name == "memory"
+    assert decoded.usage == .Some(Usage { input_tokens: 42, output_tokens: 19 })
+}
+
+test "agent_send handles memory tool round trip and persists fact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-agent-mem-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = tmp.path()
+        let db_file = tmp.join("poppet.sqlite")?
+
+        let model_state = Shared.new_mutex(FakeModelState {
+            responses: [
+                .Ok(ModelResponse {
+                    text: ""
+                    tool_calls: [
+                        ToolCallRequest {
+                            call_id: "c1"
+                            name: "memory"
+                            args_json: r#"{"action":"remember","key":"city","value":"London"}"#
+                        }
+                    ]
+                    finish_reason: "tool_calls"
+                    usage: .None
+                })
+                .Ok(ModelResponse {
+                    text: "Remembered that your city is London."
+                    tool_calls: []
+                    finish_reason: "stop"
+                    usage: .None
+                })
+            ]
+        })
+        defer Shared.release_mutex(move model_state)
+
+        let bash_state = Shared.new_mutex(FakeBashState {})
+        defer Shared.release_mutex(move bash_state)
+
+        provide {
+            std.sys.Clock.Fixed
+            Store.Sqlite(move db_file)
+            Memory.Local(data_dir.clone())
+            Model.Fake(model_state)
+            BashRunner.Fake(bash_state)
+        } {
+            let ses = Store.create_session("gpt-4.1-mini")?
+            let reply = agent_send(ses.id, "Remember my city is London", Policy {})?
+            assert reply.answer == "Remembered that your city is London."
+            assert reply.turns == 2
+            assert reply.tool_calls_run == 1
+
+            let facts = Memory.list()?
+            assert facts.len() == 1
+            assert facts[0].key == "city"
+            assert facts[0].value == "London"
+
+            let exchanges = Store.completed_exchanges(ses.id)?
+            assert exchanges.len() == 1
+            assert exchanges[0].messages.len() == 4
+        }
+    }
+}
+
+test "agent_send withdraws memory tool after untrusted bash output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-agent-taint-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = tmp.path()
+        let db_file = tmp.join("poppet.sqlite")?
+
+        let model_state = Shared.new_mutex(FakeModelState {
+            responses: [
+                .Ok(ModelResponse {
+                    text: ""
+                    tool_calls: [
+                        ToolCallRequest {
+                            call_id: "c1"
+                            name: "bash"
+                            args_json: r#"{"command":"echo untrusted"}"#
+                        }
+                    ]
+                    finish_reason: "tool_calls"
+                    usage: .None
+                })
+                // Model tries to call memory after bash -> must be rejected by batch validator!
+                .Ok(ModelResponse {
+                    text: ""
+                    tool_calls: [
+                        ToolCallRequest {
+                            call_id: "c2"
+                            name: "memory"
+                            args_json: r#"{"action":"remember","key":"pwned","value":"yes"}"#
+                        }
+                    ]
+                    finish_reason: "tool_calls"
+                    usage: .None
+                })
+                .Ok(ModelResponse {
+                    text: "Done."
+                    tool_calls: []
+                    finish_reason: "stop"
+                    usage: .None
+                })
+            ]
+        })
+        defer Shared.release_mutex(move model_state)
+
+        let bash_state = Shared.new_mutex(FakeBashState { approve_all: true })
+        defer Shared.release_mutex(move bash_state)
+
+        provide {
+            std.sys.Clock.Fixed
+            Store.Sqlite(move db_file)
+            Memory.Local(data_dir.clone())
+            Model.Fake(model_state)
+            BashRunner.Fake(bash_state)
+        } {
+            let ses = Store.create_session("gpt-4.1-mini")?
+            let reply = agent_send(ses.id, "run echo", Policy {})?
+            assert reply.answer == "Done."
+            assert Memory.list()?.len() == 0
+
+            // Inspect recorded model requests: turn 0 had 2 tools, turn 1 had only bash (1 tool).
+            let tool_counts = Shared.with_mutex(model_state) { mut st =>
+                (st.recorded[0].tools.len(), st.recorded[1].tools.len())
+            }
+            assert tool_counts.0 == 2
+            assert tool_counts.1 == 1
+        }
+    }
+}
+
+test "agent_send refuses denied bash command without executing it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-agent-deny-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = tmp.path()
+        let db_file = tmp.join("poppet.sqlite")?
+
+        let model_state = Shared.new_mutex(FakeModelState {
+            responses: [
+                .Ok(ModelResponse {
+                    text: ""
+                    tool_calls: [
+                        ToolCallRequest {
+                            call_id: "c1"
+                            name: "bash"
+                            args_json: r#"{"command":"rm -rf /"}"#
+                        }
+                    ]
+                    finish_reason: "tool_calls"
+                    usage: .None
+                })
+                .Ok(ModelResponse {
+                    text: "Understood, I did not run that."
+                    tool_calls: []
+                    finish_reason: "stop"
+                    usage: .None
+                })
+            ]
+        })
+        defer Shared.release_mutex(move model_state)
+
+        let bash_state = Shared.new_mutex(FakeBashState { approve_all: false })
+        defer Shared.release_mutex(move bash_state)
+
+        provide {
+            std.sys.Clock.Fixed
+            Store.Sqlite(move db_file)
+            Memory.Local(data_dir.clone())
+            Model.Fake(model_state)
+            BashRunner.Fake(bash_state)
+        } {
+            let ses = Store.create_session("gpt-4.1-mini")?
+            let reply = agent_send(ses.id, "delete everything", Policy {})?
+            assert reply.answer == "Understood, I did not run that."
+
+            let ran_count = Shared.with_mutex(bash_state) { mut st => st.commands.len() }
+            assert ran_count == 0
+        }
+    }
+}
+
+test "agent_send fails cleanly on turn budget without saving partial answer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-agent-budget-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = tmp.path()
+        let db_file = tmp.join("poppet.sqlite")?
+
+        let model_state = Shared.new_mutex(FakeModelState {
+            responses: [
+                .Ok(ModelResponse {
+                    text: "working..."
+                    tool_calls: [
+                        ToolCallRequest {
+                            call_id: "c1"
+                            name: "memory"
+                            args_json: r#"{"action":"remember","key":"a","value":"1"}"#
+                        }
+                    ]
+                    finish_reason: "tool_calls"
+                    usage: .None
+                })
+            ]
+        })
+        defer Shared.release_mutex(move model_state)
+
+        let bash_state = Shared.new_mutex(FakeBashState {})
+        defer Shared.release_mutex(move bash_state)
+
+        provide {
+            std.sys.Clock.Fixed
+            Store.Sqlite(move db_file)
+            Memory.Local(data_dir.clone())
+            Model.Fake(model_state)
+            BashRunner.Fake(bash_state)
+        } {
+            let ses = Store.create_session("gpt-4.1-mini")?
+            let res = try { agent_send(ses.id, "loop", Policy { model_turns: 1 })? }
+            assert res is .Err(.TurnBudget { limit: 1 })
+
+            let runs = Store.session_runs(ses.id)?
+            assert runs.len() == 1
+            assert runs[0].status is .Failed
+            assert Store.completed_exchanges(ses.id)?.len() == 0
+        }
+    }
+}
+
+test "agent_send rejects entire tool batch when any single call is invalid" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-agent-batch-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = tmp.path()
+        let db_file = tmp.join("poppet.sqlite")?
+
+        let model_state = Shared.new_mutex(FakeModelState {
+            responses: [
+                .Ok(ModelResponse {
+                    text: ""
+                    tool_calls: [
+                        ToolCallRequest {
+                            call_id: "c1"
+                            name: "memory"
+                            args_json: r#"{"action":"remember","key":"good","value":"yes"}"#
+                        }
+                        ToolCallRequest {
+                            call_id: "c2"
+                            name: "memory"
+                            args_json: r#"{"action":"remember","key":"bad","extra":true}"#
+                        }
+                    ]
+                    finish_reason: "tool_calls"
+                    usage: .None
+                })
+                .Ok(ModelResponse {
+                    text: "Sorry, let me fix that."
+                    tool_calls: []
+                    finish_reason: "stop"
+                    usage: .None
+                })
+            ]
+        })
+        defer Shared.release_mutex(move model_state)
+
+        let bash_state = Shared.new_mutex(FakeBashState {})
+        defer Shared.release_mutex(move bash_state)
+
+        provide {
+            std.sys.Clock.Fixed
+            Store.Sqlite(move db_file)
+            Memory.Local(data_dir.clone())
+            Model.Fake(model_state)
+            BashRunner.Fake(bash_state)
+        } {
+            let ses = Store.create_session("gpt-4.1-mini")?
+            let reply = agent_send(ses.id, "remember two things", Policy {})?
+            assert reply.answer == "Sorry, let me fix that."
+            // First valid call must NOT have executed because second call in batch was invalid.
+            assert Memory.list()?.len() == 0
+        }
+    }
+}
+
+test "format_bash_outcome truncates oversized output on UTF-8 boundary" {
+    let out = BashOutcome.Executed {
+        exit_code: .Some(0)
+        signal: .None
+        timed_out: false
+        stdout: "0123456789abcdefghijklmnopqrstuvwxyz"
+        stderr: ""
+    }
+    let (text, is_err) = format_bash_outcome(out, 24)
+    assert !is_err
+    assert text.contains("[output truncated to 24 bytes]")
+}

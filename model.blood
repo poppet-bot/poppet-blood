@@ -1,0 +1,278 @@
+namespace poppet
+
+@derive(std.Eq, std.Show)
+pub enum ModelError {
+    Auth { status: u16, message: str }
+    RateLimit { message: str }
+    ContextLimit { message: str }
+    Timeout { message: str }
+    Http { status: u16, message: str }
+    Network { message: str }
+    Protocol { message: str }
+}
+
+pub service Model {
+    fn complete(req: ModelRequest) -> ModelResponse fails { ModelError }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+priv fn push_openai_message(mut out: std.bytes.Bytes, msg: Message) {
+    match msg.role {
+        .User => {
+            out.push_str("{\"role\":\"user\",\"content\":")
+            push_json_str(mut out, msg.payload.text)
+            out.push_byte('}')
+        }
+        .Assistant => {
+            out.push_str("{\"role\":\"assistant\",\"content\":")
+            if msg.payload.text.is_empty() && !msg.payload.tool_calls.is_empty() {
+                out.push_str("null")
+            } else {
+                push_json_str(mut out, msg.payload.text)
+            }
+            if !msg.payload.tool_calls.is_empty() {
+                out.push_str(",\"tool_calls\":[")
+                for i in 0..msg.payload.tool_calls.len() {
+                    if i > 0 { out.push_byte(',') }
+                    let tc = msg.payload.tool_calls[i]
+                    out.push_str("{\"id\":")
+                    push_json_str(mut out, tc.call_id)
+                    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                    push_json_str(mut out, tc.name)
+                    out.push_str(",\"arguments\":")
+                    push_json_str(mut out, tc.args_json)
+                    out.push_str("}}")
+                }
+                out.push_byte(']')
+            }
+            out.push_byte('}')
+        }
+        .Tool => {
+            out.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+            let cid = msg.payload.tool_call_id ?? ""
+            push_json_str(mut out, cid)
+            out.push_str(",\"content\":")
+            push_json_str(mut out, msg.payload.text)
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn encode_openai_request(req: ModelRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"model\":")
+    push_json_str(mut out, req.model)
+    if req.max_output_tokens > 0 {
+        out.push_str(",\"max_tokens\":")
+        out.push_u64(req.max_output_tokens)
+    }
+    out.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
+    push_json_str(mut out, req.instructions)
+    out.push_byte('}')
+    for msg in req.messages {
+        out.push_byte(',')
+        push_openai_message(mut out, msg)
+    }
+    out.push_byte(']')
+
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let t = req.tools[i]
+            out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+            push_json_str(mut out, t.name)
+            out.push_str(",\"description\":")
+            push_json_str(mut out, t.description)
+            out.push_str(",\"parameters\":")
+            out.push_str(t.parameters_json)
+            out.push_str("}}")
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn cursor_err(e: std.json.Bad) -> ModelError {
+    ModelError.Protocol { message: "malformed provider JSON: ${e.format()}" }
+}
+
+priv fn validate_json_args(args_json: str) fails { ModelError } {
+    let c = std.json.Cursor.new(args_json)
+    let k = try { c.kind()? } catch { e => fail cursor_err(e) }
+    if !(k is std.json.Kind.Object) {
+        fail ModelError.Protocol { message: "tool call arguments must be a JSON object" }
+    }
+}
+
+pub fn decode_openai_response(body: [u8]) -> ModelResponse fails { ModelError } {
+    let root = std.json.Cursor.new(body)
+    let choices = try { root.field("choices")? } catch { e => fail cursor_err(e) }
+    let first = try { choices.index(0)? } catch { e => fail cursor_err(e) }
+
+    let finish_reason = try {
+        first.opt_str("finish_reason")? ?? ""
+    } catch {
+        e => fail cursor_err(e)
+    }
+    if finish_reason.is_empty() {
+        fail ModelError.Protocol { message: "provider response missing finish_reason" }
+    }
+
+    let msg = try { first.field("message")? } catch { e => fail cursor_err(e) }
+    let text = try {
+        match msg.get_field("content")? {
+            .None => ""
+            .Some(c) => {
+                if c.kind()? is std.json.Kind.Null {
+                    ""
+                } else {
+                    c.as_str()?
+                }
+            }
+        }
+    } catch {
+        e => fail cursor_err(e)
+    }
+
+    let tool_calls: Vec<ToolCallRequest> = []
+    let tc_field = try { msg.get_field("tool_calls")? } catch { e => fail cursor_err(e) }
+    if tc_field is .Some(tc_cur) {
+        let tc_kind = try { tc_cur.kind()? } catch { e => fail cursor_err(e) }
+        if !(tc_kind is std.json.Kind.Null) {
+            let iter = tc_cur
+            while true {
+                let next_el = try { iter.next_elem()? } catch { e => fail cursor_err(e) }
+                let .Some(el) = next_el else { break }
+                let call_id = try { el.field("id")?.as_str()? } catch { e => fail cursor_err(e) }
+                let func = try { el.field("function")? } catch { e => fail cursor_err(e) }
+                let name = try { func.field("name")?.as_str()? } catch { e => fail cursor_err(e) }
+                let args_json = try { func.field("arguments")?.as_str()? } catch { e => fail cursor_err(e) }
+                if call_id.is_empty() || name.is_empty() {
+                    fail ModelError.Protocol { message: "tool call missing id or function name" }
+                }
+                validate_json_args(args_json)?
+                tool_calls.push(ToolCallRequest { call_id, name, args_json })
+            }
+        }
+    }
+
+    let usage: Option<Usage> = try {
+        match root.get_field("usage")? {
+            .None => .None
+            .Some(u) => {
+                if u.kind()? is std.json.Kind.Null {
+                    .None
+                } else {
+                    let input_tokens = u.u64_or("prompt_tokens", 0)?
+                    let output_tokens = u.u64_or("completion_tokens", 0)?
+                    .Some(Usage { input_tokens, output_tokens })
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+
+    ModelResponse { text, tool_calls, finish_reason, usage }
+}
+
+priv fn extract_api_error_message(body: [u8]) -> str {
+    let from_json = try {
+        let root = std.json.Cursor.new(body)
+        let err = root.field("error")?
+        err.field("message")?.as_str()?
+    }
+    if from_json is .Ok(msg) && !msg.is_empty() {
+        let (short, _) = truncate_utf8(msg, 512)
+        return short
+    }
+    let raw = std.text.from_utf8_lossy(body)
+    let (short, _) = truncate_utf8(raw.trim(), 512)
+    short
+}
+
+priv fn classify_http_error(status: u16, body: [u8]) -> ModelError {
+    let msg = extract_api_error_message(body)
+    if status == 401 || status == 403 {
+        return ModelError.Auth { status, message: msg }
+    }
+    if status == 429 {
+        return ModelError.RateLimit { message: msg }
+    }
+    if status == 400 && (msg.contains("context_length") || msg.contains("maximum context") || msg.contains("too many tokens")) {
+        return ModelError.ContextLimit { message: msg }
+    }
+    ModelError.Http { status, message: msg }
+}
+
+pub layer Model.OpenAi(move base_url: str, move api_key: str, max_response_bytes: u64): Model needs { http.Client } {
+    fn complete(req: ModelRequest) -> ModelResponse fails { ModelError } {
+        let url = "$base_url/chat/completions"
+        let payload = encode_openai_request(req)
+        let http_req = try {
+            http.ClientRequest.post(url)
+                .with_bearer(api_key)?
+                .with_json_body(payload)
+                .with_timeout(http.ClientTimeout {
+                    connect_ms: 10_000
+                    headers_ms: req.timeout_ms
+                    total_ms: req.timeout_ms
+                    idle_ms: 30_000
+                })
+        } catch {
+            e => fail ModelError.Protocol { message: "invalid HTTP header: $e" }
+        }
+        let sized_req = http.ClientRequest {
+            max_response_bytes
+            ..http_req
+        }
+
+        let resp = try {
+            http.Client.execute(sized_req)?
+        } catch {
+            e => {
+                let desc = e.describe()
+                if desc.contains("timeout") || desc.contains("Timeout") || desc.contains("timed out") {
+                    fail ModelError.Timeout { message: desc }
+                }
+                fail ModelError.Network { message: desc }
+            }
+        }
+
+        if resp.status < 200 || resp.status >= 300 {
+            fail classify_http_error(resp.status, resp.body.view_of())
+        }
+
+        decode_openai_response(resp.body.view_of())?
+    }
+}
+
+pub struct FakeModelState {
+    pub responses: Vec<Result<ModelResponse, ModelError>>
+    pub cursor: u64 = 0
+    pub recorded: Vec<ModelRequest> = []
+}
+
+pub layer Model.Fake(state: Shared<Mutex<FakeModelState>>): Model {
+    fn complete(req: ModelRequest) -> ModelResponse fails { ModelError } {
+        let step: Result<ModelResponse, ModelError> = Shared.with_mutex(state) { mut st =>
+            st.recorded.push(req.clone())
+            if st.cursor >= st.responses.len() {
+                .Err(ModelError.Protocol { message: "Model.Fake ran out of scripted responses" })
+            } else {
+                let idx = st.cursor
+                st.cursor += 1
+                st.responses[idx].clone()
+            }
+        }
+        match move step {
+            .Ok(r) => r
+            .Err(e) => fail e
+        }
+    }
+}

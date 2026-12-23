@@ -1,0 +1,240 @@
+namespace poppet
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RunStatus {
+    Pending
+    Running
+    Completed
+    Failed
+    Interrupted
+}
+
+pub fn RunStatus.as_str(s: RunStatus) -> str {
+    match s {
+        .Pending => "pending"
+        .Running => "running"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Interrupted => "interrupted"
+    }
+}
+
+pub fn RunStatus.parse(raw: str) -> Option<RunStatus> {
+    if raw == "pending" { return .Some(.Pending) }
+    if raw == "running" { return .Some(.Running) }
+    if raw == "completed" { return .Some(.Completed) }
+    if raw == "failed" { return .Some(.Failed) }
+    if raw == "interrupted" { return .Some(.Interrupted) }
+    .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ToolStatus {
+    Pending
+    Running
+    Completed
+    Failed
+    Interrupted
+    Uncertain
+}
+
+pub fn ToolStatus.as_str(s: ToolStatus) -> str {
+    match s {
+        .Pending => "pending"
+        .Running => "running"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Interrupted => "interrupted"
+        .Uncertain => "uncertain"
+    }
+}
+
+pub fn ToolStatus.parse(raw: str) -> Option<ToolStatus> {
+    if raw == "pending" { return .Some(.Pending) }
+    if raw == "running" { return .Some(.Running) }
+    if raw == "completed" { return .Some(.Completed) }
+    if raw == "failed" { return .Some(.Failed) }
+    if raw == "interrupted" { return .Some(.Interrupted) }
+    if raw == "uncertain" { return .Some(.Uncertain) }
+    .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MessageRole {
+    User
+    Assistant
+    Tool
+}
+
+pub fn MessageRole.as_str(r: MessageRole) -> str {
+    match r {
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+pub fn MessageRole.parse(raw: str) -> Option<MessageRole> {
+    if raw == "user" { return .Some(.User) }
+    if raw == "assistant" { return .Some(.Assistant) }
+    if raw == "tool" { return .Some(.Tool) }
+    .None
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolCallRequest {
+    pub call_id: str
+    pub name: str
+    pub args_json: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct StoredMessagePayload {
+    pub text: str = ""
+    pub tool_calls: Vec<ToolCallRequest> = []
+    pub tool_call_id: Option<str> = .None
+    pub tool_name: Option<str> = .None
+    pub is_error: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct Message {
+    pub id: i64 = 0
+    pub run_id: str = ""
+    pub role: MessageRole
+    pub payload: StoredMessagePayload
+    pub created_at: i64 = 0
+}
+
+@derive(std.Eq, std.Show)
+pub struct Session {
+    pub id: str
+    pub model: str
+    pub created_at: i64
+    pub updated_at: i64
+    pub message_count: u64 = 0
+}
+
+@derive(std.Eq, std.Show)
+pub struct Run {
+    pub id: str
+    pub session_id: str
+    pub status: RunStatus
+    pub failure_reason: Option<str>
+    pub created_at: i64
+    pub finished_at: Option<i64>
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolCallRecord {
+    pub id: str
+    pub run_id: str
+    pub call_id: str
+    pub name: str
+    pub args_json: str
+    pub status: ToolStatus
+    pub result_json: Option<str>
+}
+
+@derive(std.Eq, std.Show)
+pub struct Exchange {
+    pub run_id: str
+    pub messages: Vec<Message>
+}
+
+@derive(std.Eq, std.Show)
+pub struct Fact {
+    pub key: str
+    pub value: str
+    pub updated_at: i64
+}
+
+@derive(std.Eq, std.Show)
+pub enum MemoryAction {
+    Remember { key: str, value: str }
+    Replace { key: str, value: str }
+    Forget { key: str }
+}
+
+@derive(std.Eq, std.Show)
+pub struct MemorySnapshot {
+    pub soul: Option<str>
+    pub profile: Option<str>
+    pub facts: Vec<Fact>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Usage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub parameters_json: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct ModelRequest {
+    pub model: str
+    pub instructions: str
+    pub messages: Vec<Message>
+    pub tools: Vec<ToolDef>
+    pub max_output_tokens: u64
+    pub timeout_ms: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct ModelResponse {
+    pub text: str
+    pub tool_calls: Vec<ToolCallRequest>
+    pub finish_reason: str
+    pub usage: Option<Usage>
+}
+
+@derive(std.Eq, std.Show)
+pub enum RunOutcome {
+    Completed { answer: str }
+    Failed { reason: str }
+    Interrupted { reason: str }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+pub fn generate_id(prefix: str) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(12) ?? [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 1 + raw.len() * 2)
+    out.push_str(prefix)
+    out.push_byte('_')
+    for b in raw {
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+    }
+    out.to_str() ?? "${prefix}_000000000000000000000000"
+}
+
+pub fn truncate_utf8(s: str, max_bytes: u64) -> (str, bool) {
+    if s.len() <= max_bytes {
+        return (s.clone(), false)
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head: view str = s[..cut]
+    (head.to_owned(), true)
+}
+
+pub fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}

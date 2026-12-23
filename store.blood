@@ -1,0 +1,829 @@
+namespace poppet
+
+@derive(std.Eq, std.Show)
+pub enum StoreError {
+    Db { message: str }
+    Io { message: str }
+    Corrupt { message: str }
+    NotFound { entity: str, id: str }
+    SessionBusy { session_id: str }
+    InvalidState { message: str }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StoreCounts {
+    pub schema_version: i64
+    pub sessions: u64
+    pub runs: u64
+    pub messages: u64
+    pub facts: u64
+}
+
+pub service Store {
+    fn create_session(model: str) -> Session fails { StoreError }
+    fn get_session(session_id: str) -> Session fails { StoreError }
+    fn list_sessions(limit: u64) -> Vec<Session> fails { StoreError }
+    fn completed_exchanges(session_id: str) -> Vec<Exchange> fails { StoreError }
+    fn session_messages(session_id: str) -> Vec<Message> fails { StoreError }
+    fn session_runs(session_id: str) -> Vec<Run> fails { StoreError }
+    fn queue_run(session_id: str, input_text: str) -> Run fails { StoreError }
+    fn start_run(run_id: str) -> () fails { StoreError }
+    fn record_tool_batch(run_id: str, session_id: str, assistant_text: str, calls: Vec<ToolCallRequest>) -> Vec<ToolCallRecord> fails { StoreError }
+    fn start_tool_call(tool_record_id: str) -> () fails { StoreError }
+    fn finish_tool_call(tool_record_id: str, session_id: str, run_id: str, call_id: str, tool_name: str, status: ToolStatus, result_text: str, is_error: bool) -> () fails { StoreError }
+    fn mark_tool_call_uncertain(tool_record_id: str) -> () fails { StoreError }
+    fn finish_run(run_id: str, session_id: str, outcome: RunOutcome) -> () fails { StoreError }
+    fn tool_calls_for_run(run_id: str) -> Vec<ToolCallRecord> fails { StoreError }
+    fn list_facts() -> Vec<Fact> fails { StoreError }
+    fn append_fact_revision(key: str, value: Option<str>, origin: str, source_run_id: Option<str>) -> () fails { StoreError }
+    fn counts() -> StoreCounts fails { StoreError }
+}
+
+priv fn db_err(e: bsqlite.Error) -> StoreError {
+    StoreError.Db { message: bsqlite.error_text(e) }
+}
+
+priv fn sql_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn sql_opt_text(s: Option<str>) -> bsqlite.OwnedVal {
+    match s {
+        .Some(v) => sql_text(v)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { StoreError } {
+    let .Some(v) = rows.cell(row, col) else {
+        fail StoreError.Corrupt { message: "missing column $col in row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Text(bytes) => {
+            try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+                std.Malformed { .. } => fail StoreError.Corrupt { message: "invalid UTF-8 in text column" }
+            }
+        }
+        _ => fail StoreError.Corrupt { message: "expected text in column $col" }
+    }
+}
+
+priv fn cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { StoreError } {
+    let .Some(v) = rows.cell(row, col) else {
+        fail StoreError.Corrupt { message: "missing column $col in row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Null => .None
+        bsqlite.OwnedVal.Text(bytes) => {
+            let s = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+                std.Malformed { .. } => fail StoreError.Corrupt { message: "invalid UTF-8 in text column" }
+            }
+            .Some(s)
+        }
+        _ => fail StoreError.Corrupt { message: "expected text or null in column $col" }
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { StoreError } {
+    let .Some(v) = rows.cell(row, col) else {
+        fail StoreError.Corrupt { message: "missing column $col in row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Int(n) => n
+        _ => fail StoreError.Corrupt { message: "expected integer in column $col" }
+    }
+}
+
+priv fn cell_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { StoreError } {
+    let .Some(v) = rows.cell(row, col) else {
+        fail StoreError.Corrupt { message: "missing column $col in row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Null => .None
+        bsqlite.OwnedVal.Int(n) => .Some(n)
+        _ => fail StoreError.Corrupt { message: "expected integer or null in column $col" }
+    }
+}
+
+priv fn exec_sql(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let _ = db.exec(sql)?
+    } catch {
+        e => fail db_err(e)
+    }
+}
+
+priv fn exec_p(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.exec_params(sql, params)?
+    } catch {
+        e => fail db_err(e)
+    }
+}
+
+priv fn query_p(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.query_params(sql, params)?
+    } catch {
+        e => fail db_err(e)
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail StoreError.Io { message: "failed to create directory $parent: $e" }
+        }
+    }
+}
+
+priv fn apply_migrations(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut db, "PRAGMA foreign_keys = ON")?
+    exec_sql(mut db, """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+        )
+    """)?
+
+    let rows = query_p(mut db, "SELECT COALESCE(MAX(id), 0) FROM schema_migrations", [])?
+    let ver = if rows.len() > 0 { cell_i64(rows, 0, 0)? } else { 0 }
+    if ver > 1 {
+        fail StoreError.Corrupt { message: "database schema version $ver is newer than supported version 1" }
+    }
+    if ver == 0 {
+        exec_sql(mut db, "BEGIN IMMEDIATE")?
+        let applied: Result<(), StoreError> = try {
+            exec_sql(mut db, """
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+            """)?
+            exec_sql(mut db, """
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES sessions(id),
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed', 'interrupted')),
+                    failure_reason TEXT,
+                    created_at INTEGER NOT NULL,
+                    finished_at INTEGER
+                )
+            """)?
+            exec_sql(mut db, """
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL REFERENCES sessions(id),
+                    run_id TEXT NOT NULL REFERENCES runs(id),
+                    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+                    payload_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+            """)?
+            exec_sql(mut db, "CREATE INDEX messages_session_id_idx ON messages(session_id, id)")?
+            exec_sql(mut db, "CREATE INDEX messages_run_id_idx ON messages(run_id, id)")?
+            exec_sql(mut db, """
+                CREATE TABLE tool_calls (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(id),
+                    call_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    args_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed', 'interrupted', 'uncertain')),
+                    result_json TEXT,
+                    created_at INTEGER NOT NULL
+                )
+            """)?
+            exec_sql(mut db, "CREATE INDEX tool_calls_run_id_idx ON tool_calls(run_id)")?
+            exec_sql(mut db, """
+                CREATE TABLE memory_revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key TEXT NOT NULL,
+                    value TEXT,
+                    origin TEXT NOT NULL CHECK (origin IN ('cli', 'turn')),
+                    source_run_id TEXT REFERENCES runs(id),
+                    created_at INTEGER NOT NULL
+                )
+            """)?
+            exec_sql(mut db, "CREATE INDEX memory_revisions_key_idx ON memory_revisions(key, id)")?
+            let mig_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(1)
+                sql_text("0001_baseline")
+                bsqlite.OwnedVal.Int(now)
+            ]
+            let _ = exec_p(mut db, "INSERT INTO schema_migrations (id, name, applied_at) VALUES (?, ?, ?)", mig_params.view_of())?
+            exec_sql(mut db, "COMMIT")?
+        }
+        if applied is .Err(e) {
+            let _ = try { exec_sql(mut db, "ROLLBACK")? }
+            fail e
+        }
+    }
+}
+
+/// Startup recovery: unfinished runs become interrupted (`process-exit`),
+/// pending tool calls become interrupted, and running tool calls become uncertain.
+priv fn recover_unfinished(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let res: Result<(), StoreError> = try {
+        let _ = exec_p(
+            mut db
+            "UPDATE tool_calls SET status = 'uncertain' WHERE status = 'running'"
+            []
+        )?
+        let _ = exec_p(
+            mut db
+            "UPDATE tool_calls SET status = 'interrupted' WHERE status = 'pending'"
+            []
+        )?
+        let run_params: Vec<bsqlite.OwnedVal> = [
+            sql_text("process-exit")
+            bsqlite.OwnedVal.Int(now)
+        ]
+        let _ = exec_p(
+            mut db
+            "UPDATE runs SET status = 'interrupted', failure_reason = ?, finished_at = ? WHERE status IN ('pending', 'running')"
+            run_params.view_of()
+        )?
+        exec_sql(mut db, "COMMIT")?
+    }
+    if res is .Err(e) {
+        let _ = try { exec_sql(mut db, "ROLLBACK")? }
+        fail e
+    }
+}
+
+priv fn open_store_db(path: str) -> Shared<Mutex<bsqlite.Database>> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    ensure_parent_dir(path)?
+    let db = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        e => fail db_err(e)
+    }
+    errdefer bsqlite.Database.close(move db)
+    let now = now_ms()
+    apply_migrations(mut db, now)?
+    recover_unfinished(mut db, now)?
+    Shared.new_mutex(move db)
+}
+
+priv fn close_store_db(move m: Shared<Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move m) { move db =>
+        bsqlite.Database.close(move db)
+    }
+}
+
+priv fn decode_message_row(rows: bsqlite.RowSet, i: u64) -> Message fails { StoreError } {
+    let id = cell_i64(rows, i, 0)?
+    let run_id = cell_str(rows, i, 1)?
+    let role_s = cell_str(rows, i, 2)?
+    let payload_s = cell_str(rows, i, 3)?
+    let created_at = cell_i64(rows, i, 4)?
+    let .Some(role) = MessageRole.parse(role_s) else {
+        fail StoreError.Corrupt { message: "unknown message role '$role_s'" }
+    }
+    let payload: StoredMessagePayload = try {
+        std.json.decode(payload_s)?
+    } catch {
+        e => fail StoreError.Corrupt { message: "invalid message payload JSON: ${e.format()}" }
+    }
+    Message { id, run_id, role, payload, created_at }
+}
+
+priv fn decode_tool_row(rows: bsqlite.RowSet, i: u64) -> ToolCallRecord fails { StoreError } {
+    let id = cell_str(rows, i, 0)?
+    let run_id = cell_str(rows, i, 1)?
+    let call_id = cell_str(rows, i, 2)?
+    let name = cell_str(rows, i, 3)?
+    let args_json = cell_str(rows, i, 4)?
+    let status_s = cell_str(rows, i, 5)?
+    let result_json = cell_opt_str(rows, i, 6)?
+    let .Some(status) = ToolStatus.parse(status_s) else {
+        fail StoreError.Corrupt { message: "unknown tool call status '$status_s'" }
+    }
+    ToolCallRecord { id, run_id, call_id, name, args_json, status, result_json }
+}
+
+priv fn db_create_session(mut db: bsqlite.Database, model: str) -> Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let id = generate_id("ses")
+    let now = now_ms()
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id)
+        sql_text(model)
+        bsqlite.OwnedVal.Int(now)
+        bsqlite.OwnedVal.Int(now)
+    ]
+    let _ = exec_p(mut db, "INSERT INTO sessions (id, model, created_at, updated_at) VALUES (?, ?, ?, ?)", params.view_of())?
+    Session {
+        id
+        model: model.clone()
+        created_at: now
+        updated_at: now
+        message_count: 0
+    }
+}
+
+priv fn db_get_session(mut db: bsqlite.Database, session_id: str) -> Session needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(session_id)]
+    let rows = query_p(
+        mut db
+        "SELECT s.id, s.model, s.created_at, s.updated_at, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) FROM sessions s WHERE s.id = ?"
+        params.view_of()
+    )?
+    if rows.len() == 0 {
+        fail StoreError.NotFound { entity: "session", id: session_id.clone() }
+    }
+    Session {
+        id: cell_str(rows, 0, 0)?
+        model: cell_str(rows, 0, 1)?
+        created_at: cell_i64(rows, 0, 2)?
+        updated_at: cell_i64(rows, 0, 3)?
+        message_count: cell_i64(rows, 0, 4)?.to_u64()
+    }
+}
+
+priv fn db_list_sessions(mut db: bsqlite.Database, limit: u64) -> Vec<Session> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+    let rows = query_p(
+        mut db
+        "SELECT s.id, s.model, s.created_at, s.updated_at, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) FROM sessions s ORDER BY s.updated_at DESC, s.id DESC LIMIT ?"
+        params.view_of()
+    )?
+    let out: Vec<Session> = []
+    for i in 0..rows.len() {
+        out.push(Session {
+            id: cell_str(rows, i, 0)?
+            model: cell_str(rows, i, 1)?
+            created_at: cell_i64(rows, i, 2)?
+            updated_at: cell_i64(rows, i, 3)?
+            message_count: cell_i64(rows, i, 4)?.to_u64()
+        })
+    }
+    out
+}
+
+priv fn db_completed_exchanges(mut db: bsqlite.Database, session_id: str) -> Vec<Exchange> needs { std.sys.Fs } fails { StoreError } {
+    let _ = db_get_session(mut db, session_id)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(session_id)]
+    let run_rows = query_p(
+        mut db
+        "SELECT id FROM runs WHERE session_id = ? AND status = 'completed' ORDER BY created_at ASC, rowid ASC"
+        params.view_of()
+    )?
+    let exchanges: Vec<Exchange> = []
+    for r in 0..run_rows.len() {
+        let run_id = cell_str(run_rows, r, 0)?
+        let mp: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+        let msg_rows = query_p(
+            mut db
+            "SELECT id, run_id, role, payload_json, created_at FROM messages WHERE run_id = ? ORDER BY id ASC"
+            mp.view_of()
+        )?
+        let msgs: Vec<Message> = []
+        for m in 0..msg_rows.len() {
+            msgs.push(decode_message_row(msg_rows, m)?)
+        }
+        exchanges.push(Exchange { run_id, messages: msgs })
+    }
+    exchanges
+}
+
+priv fn db_session_messages(mut db: bsqlite.Database, session_id: str) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
+    let _ = db_get_session(mut db, session_id)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(session_id)]
+    let rows = query_p(
+        mut db
+        "SELECT id, run_id, role, payload_json, created_at FROM messages WHERE session_id = ? ORDER BY id ASC"
+        params.view_of()
+    )?
+    let out: Vec<Message> = []
+    for i in 0..rows.len() {
+        out.push(decode_message_row(rows, i)?)
+    }
+    out
+}
+
+priv fn db_session_runs(mut db: bsqlite.Database, session_id: str) -> Vec<Run> needs { std.sys.Fs } fails { StoreError } {
+    let _ = db_get_session(mut db, session_id)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(session_id)]
+    let rows = query_p(
+        mut db
+        "SELECT id, session_id, status, failure_reason, created_at, finished_at FROM runs WHERE session_id = ? ORDER BY created_at ASC, rowid ASC"
+        params.view_of()
+    )?
+    let out: Vec<Run> = []
+    for i in 0..rows.len() {
+        let status_s = cell_str(rows, i, 2)?
+        let .Some(status) = RunStatus.parse(status_s) else {
+            fail StoreError.Corrupt { message: "unknown run status '$status_s'" }
+        }
+        out.push(Run {
+            id: cell_str(rows, i, 0)?
+            session_id: cell_str(rows, i, 1)?
+            status
+            failure_reason: cell_opt_str(rows, i, 3)?
+            created_at: cell_i64(rows, i, 4)?
+            finished_at: cell_opt_i64(rows, i, 5)?
+        })
+    }
+    out
+}
+
+priv fn db_queue_run(mut db: bsqlite.Database, session_id: str, input_text: str) -> Run needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let run_id = generate_id("run")
+    let now = now_ms()
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let res: Result<Run, StoreError> = try {
+        let _ = db_get_session(mut db, session_id)?
+        let active_p: Vec<bsqlite.OwnedVal> = [sql_text(session_id)]
+        let active_rows = query_p(
+            mut db
+            "SELECT id FROM runs WHERE session_id = ? AND status IN ('pending', 'running') LIMIT 1"
+            active_p.view_of()
+        )?
+        if active_rows.len() > 0 {
+            fail StoreError.SessionBusy { session_id: session_id.clone() }
+        }
+
+        let run_p: Vec<bsqlite.OwnedVal> = [
+            sql_text(run_id)
+            sql_text(session_id)
+            sql_text("pending")
+            bsqlite.OwnedVal.Int(now)
+        ]
+        let _ = exec_p(mut db, "INSERT INTO runs (id, session_id, status, created_at) VALUES (?, ?, ?, ?)", run_p.view_of())?
+
+        let payload = StoredMessagePayload { text: input_text.clone() }
+        let msg_p: Vec<bsqlite.OwnedVal> = [
+            sql_text(session_id)
+            sql_text(run_id)
+            sql_text("user")
+            sql_text(std.json.encode(payload))
+            bsqlite.OwnedVal.Int(now)
+        ]
+        let _ = exec_p(mut db, "INSERT INTO messages (session_id, run_id, role, payload_json, created_at) VALUES (?, ?, ?, ?, ?)", msg_p.view_of())?
+
+        let upd_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), sql_text(session_id)]
+        let _ = exec_p(mut db, "UPDATE sessions SET updated_at = ? WHERE id = ?", upd_p.view_of())?
+        exec_sql(mut db, "COMMIT")?
+
+        Run {
+            id: run_id
+            session_id: session_id.clone()
+            status: .Pending
+            failure_reason: .None
+            created_at: now
+            finished_at: .None
+        }
+    }
+    match move res {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = try { exec_sql(mut db, "ROLLBACK")? }
+            fail e
+        }
+    }
+}
+
+priv fn db_start_run(mut db: bsqlite.Database, run_id: str) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+    let changed = exec_p(mut db, "UPDATE runs SET status = 'running' WHERE id = ? AND status = 'pending'", p.view_of())?
+    if changed != 1 {
+        fail StoreError.InvalidState { message: "run $run_id is not pending" }
+    }
+}
+
+priv fn db_record_tool_batch(
+    mut db: bsqlite.Database
+    run_id: str
+    session_id: str
+    assistant_text: str
+    calls: Vec<ToolCallRequest>
+) -> Vec<ToolCallRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let now = now_ms()
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let res: Result<Vec<ToolCallRecord>, StoreError> = try {
+        let payload = StoredMessagePayload {
+            text: assistant_text.clone()
+            tool_calls: calls.clone()
+        }
+        let msg_p: Vec<bsqlite.OwnedVal> = [
+            sql_text(session_id)
+            sql_text(run_id)
+            sql_text("assistant")
+            sql_text(std.json.encode(payload))
+            bsqlite.OwnedVal.Int(now)
+        ]
+        let _ = exec_p(mut db, "INSERT INTO messages (session_id, run_id, role, payload_json, created_at) VALUES (?, ?, ?, ?, ?)", msg_p.view_of())?
+
+        let records: Vec<ToolCallRecord> = []
+        for call in calls {
+            let rec_id = generate_id("tc")
+            let tc_p: Vec<bsqlite.OwnedVal> = [
+                sql_text(rec_id)
+                sql_text(run_id)
+                sql_text(call.call_id)
+                sql_text(call.name)
+                sql_text(call.args_json)
+                sql_text("pending")
+                bsqlite.OwnedVal.Int(now)
+            ]
+            let _ = exec_p(
+                mut db
+                "INSERT INTO tool_calls (id, run_id, call_id, name, args_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                tc_p.view_of()
+            )?
+            records.push(ToolCallRecord {
+                id: rec_id
+                run_id: run_id.clone()
+                call_id: call.call_id.clone()
+                name: call.name.clone()
+                args_json: call.args_json.clone()
+                status: .Pending
+                result_json: .None
+            })
+        }
+        exec_sql(mut db, "COMMIT")?
+        records
+    }
+    match move res {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = try { exec_sql(mut db, "ROLLBACK")? }
+            fail e
+        }
+    }
+}
+
+priv fn db_start_tool_call(mut db: bsqlite.Database, tool_record_id: str) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(tool_record_id)]
+    let changed = exec_p(mut db, "UPDATE tool_calls SET status = 'running' WHERE id = ? AND status = 'pending'", p.view_of())?
+    if changed != 1 {
+        fail StoreError.InvalidState { message: "tool call $tool_record_id is not pending" }
+    }
+}
+
+priv fn db_finish_tool_call(
+    mut db: bsqlite.Database
+    tool_record_id: str
+    session_id: str
+    run_id: str
+    call_id: str
+    tool_name: str
+    status: ToolStatus
+    result_text: str
+    is_error: bool
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now = now_ms()
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let res: Result<(), StoreError> = try {
+        let tc_p: Vec<bsqlite.OwnedVal> = [
+            sql_text(status.as_str())
+            sql_text(result_text)
+            sql_text(tool_record_id)
+        ]
+        let changed = exec_p(
+            mut db
+            "UPDATE tool_calls SET status = ?, result_json = ? WHERE id = ? AND status IN ('pending', 'running')"
+            tc_p.view_of()
+        )?
+        if changed != 1 {
+            fail StoreError.InvalidState { message: "tool call $tool_record_id cannot transition to ${status.as_str()}" }
+        }
+        let payload = StoredMessagePayload {
+            text: result_text.clone()
+            tool_call_id: .Some(call_id.clone())
+            tool_name: .Some(tool_name.clone())
+            is_error
+        }
+        let msg_p: Vec<bsqlite.OwnedVal> = [
+            sql_text(session_id)
+            sql_text(run_id)
+            sql_text("tool")
+            sql_text(std.json.encode(payload))
+            bsqlite.OwnedVal.Int(now)
+        ]
+        let _ = exec_p(mut db, "INSERT INTO messages (session_id, run_id, role, payload_json, created_at) VALUES (?, ?, ?, ?, ?)", msg_p.view_of())?
+        exec_sql(mut db, "COMMIT")?
+    }
+    if res is .Err(e) {
+        let _ = try { exec_sql(mut db, "ROLLBACK")? }
+        fail e
+    }
+}
+
+priv fn db_mark_tool_call_uncertain(mut db: bsqlite.Database, tool_record_id: str) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(tool_record_id)]
+    let _ = exec_p(mut db, "UPDATE tool_calls SET status = 'uncertain' WHERE id = ? AND status = 'running'", p.view_of())?
+}
+
+priv fn db_finish_run(mut db: bsqlite.Database, run_id: str, session_id: str, outcome: RunOutcome) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now = now_ms()
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let res: Result<(), StoreError> = try {
+        match outcome {
+            .Completed { answer } => {
+                let payload = StoredMessagePayload { text: answer.clone() }
+                let msg_p: Vec<bsqlite.OwnedVal> = [
+                    sql_text(session_id)
+                    sql_text(run_id)
+                    sql_text("assistant")
+                    sql_text(std.json.encode(payload))
+                    bsqlite.OwnedVal.Int(now)
+                ]
+                let _ = exec_p(mut db, "INSERT INTO messages (session_id, run_id, role, payload_json, created_at) VALUES (?, ?, ?, ?, ?)", msg_p.view_of())?
+
+                let run_p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.Int(now)
+                    sql_text(run_id)
+                ]
+                let changed = exec_p(mut db, "UPDATE runs SET status = 'completed', finished_at = ? WHERE id = ? AND status = 'running'", run_p.view_of())?
+                if changed != 1 {
+                    fail StoreError.InvalidState { message: "run $run_id is not running" }
+                }
+            }
+            .Failed { reason } => {
+                let tp: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+                let _ = exec_p(mut db, "UPDATE tool_calls SET status = 'interrupted' WHERE run_id = ? AND status = 'pending'", tp.view_of())?
+                let _ = exec_p(mut db, "UPDATE tool_calls SET status = 'uncertain' WHERE run_id = ? AND status = 'running'", tp.view_of())?
+                let run_p: Vec<bsqlite.OwnedVal> = [
+                    sql_text(reason)
+                    bsqlite.OwnedVal.Int(now)
+                    sql_text(run_id)
+                ]
+                let _ = exec_p(mut db, "UPDATE runs SET status = 'failed', failure_reason = ?, finished_at = ? WHERE id = ? AND status IN ('pending', 'running')", run_p.view_of())?
+            }
+            .Interrupted { reason } => {
+                let tp: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+                let _ = exec_p(mut db, "UPDATE tool_calls SET status = 'interrupted' WHERE run_id = ? AND status = 'pending'", tp.view_of())?
+                let _ = exec_p(mut db, "UPDATE tool_calls SET status = 'uncertain' WHERE run_id = ? AND status = 'running'", tp.view_of())?
+                let run_p: Vec<bsqlite.OwnedVal> = [
+                    sql_text(reason)
+                    bsqlite.OwnedVal.Int(now)
+                    sql_text(run_id)
+                ]
+                let _ = exec_p(mut db, "UPDATE runs SET status = 'interrupted', failure_reason = ?, finished_at = ? WHERE id = ? AND status IN ('pending', 'running')", run_p.view_of())?
+            }
+        }
+        let upd_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), sql_text(session_id)]
+        let _ = exec_p(mut db, "UPDATE sessions SET updated_at = ? WHERE id = ?", upd_p.view_of())?
+        exec_sql(mut db, "COMMIT")?
+    }
+    if res is .Err(e) {
+        let _ = try { exec_sql(mut db, "ROLLBACK")? }
+        fail e
+    }
+}
+
+priv fn db_tool_calls_for_run(mut db: bsqlite.Database, run_id: str) -> Vec<ToolCallRecord> needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+    let rows = query_p(
+        mut db
+        "SELECT id, run_id, call_id, name, args_json, status, result_json FROM tool_calls WHERE run_id = ? ORDER BY rowid ASC"
+        p.view_of()
+    )?
+    let out: Vec<ToolCallRecord> = []
+    for i in 0..rows.len() {
+        out.push(decode_tool_row(rows, i)?)
+    }
+    out
+}
+
+priv fn db_list_facts(mut db: bsqlite.Database) -> Vec<Fact> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(
+        mut db
+        """
+        SELECT r.key, r.value, r.created_at
+        FROM memory_revisions r
+        WHERE r.id = (SELECT MAX(r2.id) FROM memory_revisions r2 WHERE r2.key = r.key)
+          AND r.value IS NOT NULL
+        ORDER BY r.key ASC
+        """
+        []
+    )?
+    let out: Vec<Fact> = []
+    for i in 0..rows.len() {
+        out.push(Fact {
+            key: cell_str(rows, i, 0)?
+            value: cell_str(rows, i, 1)?
+            updated_at: cell_i64(rows, i, 2)?
+        })
+    }
+    out
+}
+
+priv fn db_append_fact_revision(
+    mut db: bsqlite.Database
+    key: str
+    value: Option<str>
+    origin: str
+    source_run_id: Option<str>
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now = now_ms()
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(key)
+        sql_opt_text(value)
+        sql_text(origin)
+        sql_opt_text(source_run_id)
+        bsqlite.OwnedVal.Int(now)
+    ]
+    let _ = exec_p(
+        mut db
+        "INSERT INTO memory_revisions (key, value, origin, source_run_id, created_at) VALUES (?, ?, ?, ?, ?)"
+        p.view_of()
+    )?
+}
+
+priv fn db_counts(mut db: bsqlite.Database) -> StoreCounts needs { std.sys.Fs } fails { StoreError } {
+    let v_rows = query_p(mut db, "SELECT COALESCE(MAX(id), 0) FROM schema_migrations", [])?
+    let s_rows = query_p(mut db, "SELECT COUNT(*) FROM sessions", [])?
+    let r_rows = query_p(mut db, "SELECT COUNT(*) FROM runs", [])?
+    let m_rows = query_p(mut db, "SELECT COUNT(*) FROM messages", [])?
+    let facts = db_list_facts(mut db)?
+    StoreCounts {
+        schema_version: cell_i64(v_rows, 0, 0)?
+        sessions: cell_i64(s_rows, 0, 0)?.to_u64()
+        runs: cell_i64(r_rows, 0, 0)?.to_u64()
+        messages: cell_i64(m_rows, 0, 0)?.to_u64()
+        facts: facts.len()
+    }
+}
+
+pub layer Store.Sqlite(move path: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let db_lock: Shared<Mutex<bsqlite.Database>> = open_store_db(path)?
+    defer close_store_db(move db_lock)
+
+    fn create_session(model: str) -> Session fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_create_session(mut db, model)? }
+    }
+
+    fn get_session(session_id: str) -> Session fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_get_session(mut db, session_id)? }
+    }
+
+    fn list_sessions(limit: u64) -> Vec<Session> fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_list_sessions(mut db, limit)? }
+    }
+
+    fn completed_exchanges(session_id: str) -> Vec<Exchange> fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_completed_exchanges(mut db, session_id)? }
+    }
+
+    fn session_messages(session_id: str) -> Vec<Message> fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_session_messages(mut db, session_id)? }
+    }
+
+    fn session_runs(session_id: str) -> Vec<Run> fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_session_runs(mut db, session_id)? }
+    }
+
+    fn queue_run(session_id: str, input_text: str) -> Run fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_queue_run(mut db, session_id, input_text)? }
+    }
+
+    fn start_run(run_id: str) fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_start_run(mut db, run_id)? }
+    }
+
+    fn record_tool_batch(run_id: str, session_id: str, assistant_text: str, calls: Vec<ToolCallRequest>) -> Vec<ToolCallRecord> fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_record_tool_batch(mut db, run_id, session_id, assistant_text, calls)? }
+    }
+
+    fn start_tool_call(tool_record_id: str) fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_start_tool_call(mut db, tool_record_id)? }
+    }
+
+    fn finish_tool_call(tool_record_id: str, session_id: str, run_id: str, call_id: str, tool_name: str, status: ToolStatus, result_text: str, is_error: bool) fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_finish_tool_call(mut db, tool_record_id, session_id, run_id, call_id, tool_name, status, result_text, is_error)? }
+    }
+
+    fn mark_tool_call_uncertain(tool_record_id: str) fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_mark_tool_call_uncertain(mut db, tool_record_id)? }
+    }
+
+    fn finish_run(run_id: str, session_id: str, outcome: RunOutcome) fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_finish_run(mut db, run_id, session_id, outcome)? }
+    }
+
+    fn tool_calls_for_run(run_id: str) -> Vec<ToolCallRecord> fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_tool_calls_for_run(mut db, run_id)? }
+    }
+
+    fn list_facts() -> Vec<Fact> fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_list_facts(mut db)? }
+    }
+
+    fn append_fact_revision(key: str, value: Option<str>, origin: str, source_run_id: Option<str>) fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_append_fact_revision(mut db, key, value, origin, source_run_id)? }
+    }
+
+    fn counts() -> StoreCounts fails { StoreError } {
+        Shared.with_mutex(db_lock) { mut db => db_counts(mut db)? }
+    }
+}

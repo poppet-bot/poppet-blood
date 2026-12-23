@@ -1,0 +1,43 @@
+namespace poppet
+
+test "StoredMessagePayload JSON round-trip" {
+    let payload = StoredMessagePayload {
+        text: "checking facts"
+        tool_calls: [
+            ToolCallRequest {
+                call_id: "call_1"
+                name: "memory"
+                args_json: r#"{"action":"remember","key":"city","value":"London"}"#
+            }
+        ]
+        tool_call_id: .None
+        tool_name: .None
+        is_error: false
+    }
+    let encoded = std.json.encode(payload)
+    let decoded: StoredMessagePayload = std.json.decode(encoded)?
+    assert decoded == payload
+}
+
+test "truncate_utf8 keeps UTF-8 code points whole" {
+    let s = "hello \u{1f600} world"
+    let (short, truncated) = truncate_utf8(s, 8)
+    assert truncated
+    assert short == "hello "
+    let (same, not_trunc) = truncate_utf8(s, 64)
+    assert !not_trunc
+    assert same == s
+}
+
+test "generate_id produces deterministic hex under Random.Fixed" {
+    provide { std.sys.Random.Fixed } {
+        let id = generate_id("ses")
+        assert id.starts_with("ses_")
+        assert id.len() == 28
+    }
+}
+
+test "has_nul detects embedded NUL bytes" {
+    assert !has_nul("clean text")
+    assert has_nul("bad\0text")
+}

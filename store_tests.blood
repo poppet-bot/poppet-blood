@@ -1,0 +1,99 @@
+namespace poppet
+
+test "Store.Sqlite creates session, commits run atomically, and rejects busy session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-store-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_file = tmp.join("poppet.sqlite")?
+
+        provide { std.sys.Clock.Fixed, Store.Sqlite(move db_file) } {
+            let ses = Store.create_session("gpt-4.1-mini")?
+            let run = Store.queue_run(ses.id, "hello")?
+
+            // Second concurrent run on the same session must fail SessionBusy.
+            let second = try { Store.queue_run(ses.id, "second")? }
+            assert second is .Err(.SessionBusy { .. })
+
+            Store.start_run(run.id)?
+            Store.finish_run(run.id, ses.id, .Completed { answer: "hi there" })?
+
+            let exchanges = Store.completed_exchanges(ses.id)?
+            assert exchanges.len() == 1
+            assert exchanges[0].messages.len() == 2
+            assert exchanges[0].messages[0].role is .User
+            assert exchanges[0].messages[0].payload.text == "hello"
+            assert exchanges[0].messages[1].role is .Assistant
+            assert exchanges[0].messages[1].payload.text == "hi there"
+
+            let stats = Store.counts()?
+            assert stats.schema_version == 1
+            assert stats.sessions == 1
+            assert stats.runs == 1
+            assert stats.messages == 2
+        }
+    }
+}
+
+test "Store.Sqlite crash recovery marks running tool calls uncertain and pending interrupted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-recover-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path_1 = tmp.join("poppet.sqlite")?
+        let db_path_2 = db_path_1.clone()
+
+        let ses_id = ""
+        let run_id = ""
+
+        provide { std.sys.Clock.Fixed, Store.Sqlite(move db_path_1) } {
+            let ses = Store.create_session("gpt-4.1-mini")?
+            let run = Store.queue_run(ses.id, "do two things")?
+            Store.start_run(run.id)?
+            let calls: Vec<ToolCallRequest> = [
+                ToolCallRequest { call_id: "c1", name: "bash", args_json: r#"{"command":"ls"}"# }
+                ToolCallRequest { call_id: "c2", name: "memory", args_json: r#"{"action":"remember","key":"k","value":"v"}"# }
+            ]
+            let records = Store.record_tool_batch(run.id, ses.id, "", calls)?
+            Store.start_tool_call(records[0].id)?
+            // Simulate process crash: leave records[0] running, records[1] pending, and run running.
+            ses_id = ses.id
+            run_id = run.id
+        }
+
+        // Reopen store: recovery must run automatically.
+        provide { std.sys.Clock.Fixed, Store.Sqlite(move db_path_2) } {
+            let runs = Store.session_runs(ses_id)?
+            assert runs.len() == 1
+            assert runs[0].status is .Interrupted
+            assert runs[0].failure_reason == .Some("process-exit")
+
+            let tcs = Store.tool_calls_for_run(run_id)?
+            assert tcs.len() == 2
+            assert tcs[0].status is .Uncertain
+            assert tcs[1].status is .Interrupted
+
+            // Failed/interrupted runs are excluded from completed exchanges.
+            let exchanges = Store.completed_exchanges(ses_id)?
+            assert exchanges.len() == 0
+        }
+    }
+}
+
+test "Store.Sqlite append-only fact revisions support remember, replace, and forget" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("poppet-facts-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_file = tmp.join("poppet.sqlite")?
+
+        provide { std.sys.Clock.Fixed, Store.Sqlite(move db_file) } {
+            Store.append_fact_revision("city", .Some("London"), "cli", .None)?
+            Store.append_fact_revision("editor", .Some("zed"), "cli", .None)?
+            Store.append_fact_revision("city", .Some("Edinburgh"), "cli", .None)?
+            Store.append_fact_revision("editor", .None, "cli", .None)?
+
+            let facts = Store.list_facts()?
+            assert facts.len() == 1
+            assert facts[0].key == "city"
+            assert facts[0].value == "Edinburgh"
+        }
+    }
+}
