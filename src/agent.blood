@@ -43,6 +43,43 @@ priv fn agent_error_reason(e: AgentError) -> str {
     }
 }
 
+priv fn mark_uncertain_note(tool_record_id: str) -> str needs { Store } {
+    match (try { Store.mark_tool_call_uncertain(tool_record_id)? }) {
+        .Ok(()) => ""
+        .Err(e) => " (also failed to mark call uncertain: $e)"
+    }
+}
+
+priv fn finish_tool_message(
+    rec: ToolCallRecord
+    session_id: str
+    run_id: str
+    status: ToolStatus
+    result_text: str
+    is_error: bool
+) -> Message needs { Store } fails { StoreError } {
+    Store.finish_tool_call(ToolCallCompletion {
+        tool_record_id: rec.id.clone()
+        session_id: session_id.clone()
+        run_id: run_id.clone()
+        call_id: rec.call_id.clone()
+        tool_name: rec.name.clone()
+        status
+        result_text: result_text.clone()
+        is_error
+    })?
+    Message {
+        run_id: run_id.clone()
+        role: .Tool
+        payload: StoredMessagePayload {
+            text: result_text.clone()
+            tool_call_id: .Some(rec.call_id.clone())
+            tool_name: .Some(rec.name.clone())
+            is_error
+        }
+    }
+}
+
 priv fn execute_run_loop(
     session: Session
     run: Run
@@ -70,7 +107,7 @@ priv fn execute_run_loop(
         }
 
         let tools = builtin_tool_defs(!tainted)
-        let allowed_names: Vec<str> = [t.name.clone() for t in tools]
+        let allowed_names = [t.name.clone() for t in tools]
 
         let messages = try {
             assemble_context(instructions, completed, active, tools, policy)?
@@ -115,14 +152,13 @@ priv fn execute_run_loop(
         }
 
         // Validate the entire batch before running any tool call.
-        let parsed_batch: Vec<Result<ParsedToolCall, str>> = []
-        let batch_valid = true
-        for call in resp.tool_calls {
-            let v = validate_tool_call(call, allowed_names)
+        let parsed_batch = [validate_tool_call(call, allowed_names) for call in resp.tool_calls]
+        let batch_valid = for v in parsed_batch {
             if v is .Err(_) {
-                batch_valid = false
+                break false
             }
-            parsed_batch.push(v)
+        } else {
+            true
         }
 
         // Save assistant tool request and pending tool_calls journal before dispatch.
@@ -143,26 +179,16 @@ priv fn execute_run_loop(
 
         if !batch_valid {
             for i in 0..records.len() {
-                let rec = records[i]
                 let err_text = match parsed_batch[i] {
                     .Err(reason) => reason.clone()
                     .Ok(_) => "skipped: another tool call in this batch was invalid"
                 }
-                try {
-                    Store.finish_tool_call(rec.id, session.id, run.id, rec.call_id, rec.name, .Failed, err_text, true)?
+                let msg = try {
+                    finish_tool_message(records[i], session.id, run.id, .Failed, err_text, true)?
                 } catch {
                     e => fail store_to_agent(e)
                 }
-                active.push(Message {
-                    run_id: run.id.clone()
-                    role: .Tool
-                    payload: StoredMessagePayload {
-                        text: err_text
-                        tool_call_id: .Some(rec.call_id.clone())
-                        tool_name: .Some(rec.name.clone())
-                        is_error: true
-                    }
-                })
+                active.push(msg)
             }
             continue(turn + 1, used_calls + batch_len, tainted)
         }
@@ -182,63 +208,41 @@ priv fn execute_run_loop(
 
             match parsed {
                 .Memory { action } => {
-                    let apply_res = try {
-                        Memory.apply(action, "turn", .Some(run.id.clone()), policy.facts_bytes)?
-                    }
-                    match apply_res {
+                    match (try { Memory.apply(action, .Turn, .Some(run.id.clone()), policy.facts_bytes)? }) {
                         .Ok(()) => {
                             let receipt = match action {
                                 .Remember { key, .. } => "Saved fact '$key'."
                                 .Replace { key, .. } => "Updated fact '$key'."
                                 .Forget { key } => "Forgot fact '$key'."
                             }
-                            let save_res = try {
-                                Store.finish_tool_call(rec.id, session.id, run.id, rec.call_id, rec.name, .Completed, receipt, false)?
-                            }
-                            if save_res is .Err(e) {
-                                let _ = try { Store.mark_tool_call_uncertain(rec.id)? }
-                                fail AgentError.UncertainTool {
-                                    call_id: rec.call_id.clone()
-                                    tool_name: rec.name.clone()
-                                    message: "memory change succeeded but receipt could not be saved: $e"
+                            let msg = match (try { finish_tool_message(rec, session.id, run.id, .Completed, receipt, false)? }) {
+                                .Ok(m) => m
+                                .Err(e) => {
+                                    let note = mark_uncertain_note(rec.id)
+                                    fail AgentError.UncertainTool {
+                                        call_id: rec.call_id.clone()
+                                        tool_name: rec.name.clone()
+                                        message: "memory change succeeded but receipt could not be saved: $e$note"
+                                    }
                                 }
                             }
-                            active.push(Message {
-                                run_id: run.id.clone()
-                                role: .Tool
-                                payload: StoredMessagePayload {
-                                    text: receipt
-                                    tool_call_id: .Some(rec.call_id.clone())
-                                    tool_name: .Some(rec.name.clone())
-                                    is_error: false
-                                }
-                            })
+                            active.push(msg)
                         }
                         .Err(MemoryError.Store { message }) => {
-                            let _ = try { Store.mark_tool_call_uncertain(rec.id)? }
+                            let note = mark_uncertain_note(rec.id)
                             fail AgentError.UncertainTool {
                                 call_id: rec.call_id.clone()
                                 tool_name: rec.name.clone()
-                                message: "memory write failed with uncertain store state: $message"
+                                message: "memory write failed with uncertain store state: $message$note"
                             }
                         }
                         .Err(err) => {
-                            let msg = "$err"
-                            try {
-                                Store.finish_tool_call(rec.id, session.id, run.id, rec.call_id, rec.name, .Failed, msg, true)?
+                            let msg = try {
+                                finish_tool_message(rec, session.id, run.id, .Failed, "$err", true)?
                             } catch {
                                 e => fail store_to_agent(e)
                             }
-                            active.push(Message {
-                                run_id: run.id.clone()
-                                role: .Tool
-                                payload: StoredMessagePayload {
-                                    text: msg
-                                    tool_call_id: .Some(rec.call_id.clone())
-                                    tool_name: .Some(rec.name.clone())
-                                    is_error: true
-                                }
-                            })
+                            active.push(msg)
                         }
                     }
                 }
@@ -251,31 +255,22 @@ priv fn execute_run_loop(
 
                     if !approved {
                         let (text, is_err) = format_bash_outcome(.Denied, policy.tool_bytes)
-                        try {
-                            Store.finish_tool_call(rec.id, session.id, run.id, rec.call_id, rec.name, .Failed, text, is_err)?
+                        let msg = try {
+                            finish_tool_message(rec, session.id, run.id, .Failed, text, is_err)?
                         } catch {
                             e => fail store_to_agent(e)
                         }
-                        active.push(Message {
-                            run_id: run.id.clone()
-                            role: .Tool
-                            payload: StoredMessagePayload {
-                                text
-                                tool_call_id: .Some(rec.call_id.clone())
-                                tool_name: .Some(rec.name.clone())
-                                is_error: is_err
-                            }
-                        })
+                        active.push(msg)
                     } else {
                         let outcome = try {
                             BashRunner.execute(command, policy.bash_timeout_s)?
                         } catch {
                             e => {
-                                let _ = try { Store.mark_tool_call_uncertain(rec.id)? }
+                                let note = mark_uncertain_note(rec.id)
                                 fail AgentError.UncertainTool {
                                     call_id: rec.call_id.clone()
                                     tool_name: rec.name.clone()
-                                    message: "bash execution failed with uncertain side effects: $e"
+                                    message: "bash execution failed with uncertain side effects: $e$note"
                                 }
                             }
                         }
@@ -283,33 +278,31 @@ priv fn execute_run_loop(
                         next_tainted = true
                         let (text, is_err) = format_bash_outcome(outcome, policy.tool_bytes)
                         let status = if is_err { ToolStatus.Failed } else { ToolStatus.Completed }
-                        let save_res = try {
-                            Store.finish_tool_call(rec.id, session.id, run.id, rec.call_id, rec.name, status, text, is_err)?
-                        }
-                        if save_res is .Err(e) {
-                            let _ = try { Store.mark_tool_call_uncertain(rec.id)? }
-                            fail AgentError.UncertainTool {
-                                call_id: rec.call_id.clone()
-                                tool_name: rec.name.clone()
-                                message: "bash command ran but receipt could not be saved: $e"
+                        let msg = match (try { finish_tool_message(rec, session.id, run.id, status, text, is_err)? }) {
+                            .Ok(m) => m
+                            .Err(e) => {
+                                let note = mark_uncertain_note(rec.id)
+                                fail AgentError.UncertainTool {
+                                    call_id: rec.call_id.clone()
+                                    tool_name: rec.name.clone()
+                                    message: "bash command ran but receipt could not be saved: $e$note"
+                                }
                             }
                         }
-                        active.push(Message {
-                            run_id: run.id.clone()
-                            role: .Tool
-                            payload: StoredMessagePayload {
-                                text
-                                tool_call_id: .Some(rec.call_id.clone())
-                                tool_name: .Some(rec.name.clone())
-                                is_error: is_err
-                            }
-                        })
+                        active.push(msg)
                     }
                 }
             }
         }
 
         continue(turn + 1, used_calls + batch_len, next_tainted)
+    }
+}
+
+priv fn finalize_failed_run(run_id: str, session_id: str, reason: str) -> Option<StoreError> needs { Store } {
+    match (try { Store.finish_run(run_id, session_id, .Failed { reason: reason.clone() })? }) {
+        .Ok(()) => .None
+        .Err(e) => .Some(e)
     }
 }
 
@@ -339,20 +332,22 @@ pub fn agent_send(
         e => fail store_to_agent(e)
     }
 
-    let started = try { Store.start_run(run.id)? }
-    if started is .Err(e) {
-        let _ = try { Store.finish_run(run.id, session.id, .Failed { reason: "store:start-failed" })? }
+    if (try { Store.start_run(run.id)? }) is .Err(e) {
+        let cleanup_err = finalize_failed_run(run.id, session.id, "store:start-failed")
+        if cleanup_err is .Some(ce) {
+            fail AgentError.Store { message: "$e (also failed to mark run failed: $ce)" }
+        }
         fail store_to_agent(e)
     }
 
-    let result = try {
-        execute_run_loop(session, run, instructions, input_text, policy)?
-    }
-    match move result {
+    match (try { execute_run_loop(session, run, instructions, input_text, policy)? }) {
         .Ok(reply) => reply
         .Err(err) => {
             let reason = agent_error_reason(err)
-            let _ = try { Store.finish_run(run.id, session.id, .Failed { reason })? }
+            let cleanup_err = finalize_failed_run(run.id, session.id, reason)
+            if cleanup_err is .Some(ce) {
+                fail AgentError.Store { message: "$err (also failed to record run failure: $ce)" }
+            }
             fail err
         }
     }

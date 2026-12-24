@@ -1,7 +1,10 @@
 namespace poppet
 
 priv fn print_out(s: str) needs { std.sys.Stdio } {
-    let _ = try { std.sys.Stdio.write_out(s)? }
+    let wrote = std.sys.Stdio.write_out_or_broken_pipe(s) ?? false
+    if !wrote {
+        std.sys.Stdio.eprintln("warning: stdout write ended early")
+    }
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
@@ -67,39 +70,32 @@ priv fn read_repl_line() -> Option<str> needs { std.sys.Stdio } {
 }
 
 priv fn run_chat_inner(
-    session_opt: Option<str>
-    prompt_opt: Option<str>
-    cfg: Config
+    requested_session: Option<str>
+    initial_prompt: Option<str>
+    config: Config
 ) -> u8 needs { Store, Memory, Model, BashRunner, std.sys.Stdio } {
-    let session_id = match session_opt {
-        .Some(id) => {
-            let check = try { Store.get_session(id)? }
-            match check {
-                .Ok(s) => s.id
-                .Err(e) => {
-                    std.sys.Stdio.eprintln("error: $e")
-                    return 1
-                }
+    let session_id = match requested_session {
+        .Some(id) => match (try { Store.get_session(id)? }) {
+            .Ok(s) => s.id
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: $e")
+                return 1
             }
         }
-        .None => {
-            let created = try { Store.create_session(cfg.model)? }
-            match created {
-                .Ok(s) => {
-                    std.sys.Stdio.eprintln("session: ${s.id} (${s.model})")
-                    s.id
-                }
-                .Err(e) => {
-                    std.sys.Stdio.eprintln("error: $e")
-                    return 1
-                }
+        .None => match (try { Store.create_session(config.model)? }) {
+            .Ok(s) => {
+                std.sys.Stdio.eprintln("session: ${s.id} (${s.model})")
+                s.id
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: $e")
+                return 1
             }
         }
     }
 
-    if prompt_opt is .Some(prompt) {
-        let res = try { agent_send(session_id, prompt, cfg.policy)? }
-        return match res {
+    if initial_prompt is .Some(prompt) {
+        return match (try { agent_send(session_id, prompt, config.policy)? }) {
             .Ok(reply) => {
                 print_out("${reply.answer}\n")
                 0
@@ -122,27 +118,22 @@ priv fn run_chat_inner(
         let trimmed = line.trim()
         if trimmed.is_empty() { continue }
         if trimmed == "/quit" || trimmed == "/exit" { break }
-        let res = try { agent_send(session_id, trimmed, cfg.policy)? }
-        match res {
-            .Ok(reply) => {
-                print_out("${reply.answer}\n\n")
-            }
-            .Err(e) => {
-                std.sys.Stdio.eprintln("error: $e\n")
-            }
+        match (try { agent_send(session_id, trimmed, config.policy)? }) {
+            .Ok(reply) => print_out("${reply.answer}\n\n")
+            .Err(e) => std.sys.Stdio.eprintln("error: $e\n")
         }
     }
     0
 }
 
-priv fn cmd_chat(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } {
-    let session_opt: Option<str> = .None
+priv fn cmd_chat(args: Vec<str>, config: Config) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } {
+    let requested_session: Option<str> = .None
     let prompt_parts: Vec<str> = []
-    let i: u64 = 1
+    let i = 1u64
     while i < args.len() {
         let a = args[i]
         if (a == "--session" || a == "-s") && i + 1 < args.len() {
-            session_opt = .Some(args[i + 1].clone())
+            requested_session = .Some(args[i + 1].clone())
             i += 2
         } else if a == "--help" || a == "-h" {
             print_usage()
@@ -153,13 +144,13 @@ priv fn cmd_chat(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host, std.ta
         }
     }
 
-    let prompt_opt: Option<str> = if prompt_parts.is_empty() {
+    let initial_prompt: Option<str> = if prompt_parts.is_empty() {
         .None
     } else {
         .Some(join_words(prompt_parts, 0))
     }
 
-    let api_key = match (try { cfg.require_api_key()? }) {
+    let api_key = match (try { config.require_api_key()? }) {
         .Ok(k) => k
         .Err(_) => {
             std.sys.Stdio.eprintln("error: POPPET_API_KEY (or OPENAI_API_KEY) is required for chat")
@@ -167,13 +158,13 @@ priv fn cmd_chat(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host, std.ta
         }
     }
 
-    let db_path = cfg.db_path()
-    let data_dir = cfg.data_dir.clone()
-    let base_url = cfg.base_url.clone()
-    let max_resp = cfg.policy.max_response_bytes
+    let db_path = config.db_path()
+    let data_dir = config.data_dir.clone()
+    let base_url = config.base_url.clone()
+    let max_resp = config.policy.max_response_bytes
 
-    if cfg.allow_http {
-        let reactor_cfg = http.ClientReactorConfig {
+    if config.allow_http {
+        let reactor_config = http.ClientReactorConfig {
             allow_http: true
             allow_private_ips: true
         }
@@ -181,11 +172,11 @@ priv fn cmd_chat(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host, std.ta
             provide {
                 Store.Sqlite(move db_path)
                 Memory.Local(move data_dir)
-                http.Client.Reactor(reactor_cfg)
+                http.Client.Reactor(reactor_config)
                 Model.OpenAi(move base_url, move api_key, max_resp)
                 BashRunner.Live
             } {
-                run_chat_inner(session_opt, prompt_opt, cfg)
+                run_chat_inner(requested_session, initial_prompt, config)
             }
         }
         return match res {
@@ -205,7 +196,7 @@ priv fn cmd_chat(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host, std.ta
             Model.OpenAi(move base_url, move api_key, max_resp)
             BashRunner.Live
         } {
-            run_chat_inner(session_opt, prompt_opt, cfg)
+            run_chat_inner(requested_session, initial_prompt, config)
         }
     }
     match res {
@@ -217,16 +208,17 @@ priv fn cmd_chat(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host, std.ta
     }
 }
 
-priv fn cmd_sessions(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host } {
+priv fn cmd_sessions(args: Vec<str>, config: Config) -> u8 needs { std.sys.Host } {
     let sub = if args.len() > 1 { args[1].clone() } else { "list" }
-    let db_path = cfg.db_path()
+    let db_path = config.db_path()
 
     let res = try {
         provide { Store.Sqlite(move db_path) } {
             if sub == "list" {
-                let limit: u64 = 20
-                if args.len() >= 4 && args[2] == "--limit" {
-                    limit = std.num.parse_u64(args[3]) ?? 20
+                let limit = if args.len() >= 4 && args[2] == "--limit" {
+                    std.num.parse_u64(args[3]) ?? 20
+                } else {
+                    20
                 }
                 let sessions = Store.list_sessions(limit)?
                 if sessions.is_empty() {
@@ -242,15 +234,21 @@ priv fn cmd_sessions(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host } {
                     std.sys.Stdio.eprintln("usage: poppet sessions show <ID>")
                     return 2u8
                 }
-                let sid = args[2].clone()
-                let ses = Store.get_session(sid)?
+                let ses = Store.get_session(args[2])?
                 print_out("Session: ${ses.id} (${ses.model})\n")
                 let runs = Store.session_runs(ses.id)?
-                print_out("Runs: ${runs.len()}\n\n")
+                print_out("Runs: ${runs.len()}\n")
+                for r in runs {
+                    if r.failure_reason is .Some(reason) {
+                        print_out("  ${r.id}  ${r.status.as_str()} ($reason)\n")
+                    } else {
+                        print_out("  ${r.id}  ${r.status.as_str()}\n")
+                    }
+                }
+                print_out("\n")
                 let msgs = Store.session_messages(ses.id)?
                 for m in msgs {
-                    let role = m.role.as_str()
-                    print_out("[$role] ${m.payload.text}\n")
+                    print_out("[${m.role.as_str()}] ${m.payload.text}\n")
                     for tc in m.payload.tool_calls {
                         print_out("  -> tool_call ${tc.name}(${tc.args_json})\n")
                     }
@@ -271,10 +269,10 @@ priv fn cmd_sessions(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn cmd_memory(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host } {
+priv fn cmd_memory(args: Vec<str>, config: Config) -> u8 needs { std.sys.Host } {
     let sub = if args.len() > 1 { args[1].clone() } else { "list" }
-    let db_path = cfg.db_path()
-    let data_dir = cfg.data_dir.clone()
+    let db_path = config.db_path()
+    let data_dir = config.data_dir.clone()
 
     let res = try {
         provide { Store.Sqlite(move db_path), Memory.Local(move data_dir) } {
@@ -296,7 +294,7 @@ priv fn cmd_memory(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host } {
                     } else {
                         let key = args[2].clone()
                         let value = join_words(args, 3)
-                        Memory.apply(.Remember { key: key.clone(), value }, "cli", .None, cfg.policy.facts_bytes)?
+                        Memory.apply(.Remember { key: key.clone(), value }, .Cli, .None, config.policy.facts_bytes)?
                         print_out("Saved '$key'.\n")
                         0u8
                     }
@@ -307,7 +305,7 @@ priv fn cmd_memory(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host } {
                     } else {
                         let key = args[2].clone()
                         let value = join_words(args, 3)
-                        Memory.apply(.Replace { key: key.clone(), value }, "cli", .None, cfg.policy.facts_bytes)?
+                        Memory.apply(.Replace { key: key.clone(), value }, .Cli, .None, config.policy.facts_bytes)?
                         print_out("Updated '$key'.\n")
                         0u8
                     }
@@ -317,7 +315,7 @@ priv fn cmd_memory(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host } {
                         2u8
                     } else {
                         let key = args[2].clone()
-                        Memory.apply(.Forget { key: key.clone() }, "cli", .None, cfg.policy.facts_bytes)?
+                        Memory.apply(.Forget { key: key.clone() }, .Cli, .None, config.policy.facts_bytes)?
                         print_out("Forgot '$key'.\n")
                         0u8
                     }
@@ -344,15 +342,15 @@ priv fn cmd_memory(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn cmd_doctor(cfg: Config) -> u8 needs { std.sys.Host } {
-    print_out("data_dir: ${cfg.data_dir}\n")
-    print_out("base_url: ${cfg.base_url}\n")
-    print_out("model:    ${cfg.model}\n")
-    let key_status = if cfg.api_key is .Some(_) { "set (redacted)" } else { "missing" }
+priv fn cmd_doctor(config: Config) -> u8 needs { std.sys.Host } {
+    print_out("data_dir: ${config.data_dir}\n")
+    print_out("base_url: ${config.base_url}\n")
+    print_out("model:    ${config.model}\n")
+    let key_status = if config.api_key is .Some(_) { "set (redacted)" } else { "missing" }
     print_out("api_key:  $key_status\n")
 
-    let db_path = cfg.db_path()
-    let data_dir = cfg.data_dir.clone()
+    let db_path = config.db_path()
+    let data_dir = config.data_dir.clone()
     let res = try {
         provide { Store.Sqlite(move db_path), Memory.Local(move data_dir) } {
             let counts = Store.counts()?
@@ -362,18 +360,12 @@ priv fn cmd_doctor(cfg: Config) -> u8 needs { std.sys.Host } {
             print_out("messages: ${counts.messages}\n")
             print_out("facts:    ${counts.facts}\n")
 
-            match (try { Memory.snapshot(cfg.policy)? }) {
+            match (try { Memory.snapshot(config.policy)? }) {
                 .Ok(snap) => {
-                    let soul_bytes: u64 = match snap.soul {
-                        .Some(s) => s.len()
-                        .None => 0
-                    }
-                    let profile_bytes: u64 = match snap.profile {
-                        .Some(p) => p.len()
-                        .None => 0
-                    }
-                    print_out("soul.md:    $soul_bytes / ${cfg.policy.soul_bytes} bytes\n")
-                    print_out("profile.md: $profile_bytes / ${cfg.policy.profile_bytes} bytes\n")
+                    let soul_bytes = if snap.soul is .Some(s) { s.len() } else { 0 }
+                    let profile_bytes = if snap.profile is .Some(p) { p.len() } else { 0 }
+                    print_out("soul.md:    $soul_bytes / ${config.policy.soul_bytes} bytes\n")
+                    print_out("profile.md: $profile_bytes / ${config.policy.profile_bytes} bytes\n")
                     0u8
                 }
                 .Err(e) => {
@@ -400,7 +392,7 @@ pub fn main() -> u8 {
             return 0
         }
 
-        let cfg = match (try { load_config()? }) {
+        let config = match (try { Config.from_env()? }) {
             .Ok(c) => c
             .Err(e) => {
                 std.sys.Stdio.eprintln("config error: $e")
@@ -408,15 +400,15 @@ pub fn main() -> u8 {
             }
         }
 
-        let cmd = args[0].clone()
+        let cmd = args[0]
         if cmd == "chat" {
-            cmd_chat(args, cfg)
+            cmd_chat(args, config)
         } else if cmd == "sessions" {
-            cmd_sessions(args, cfg)
+            cmd_sessions(args, config)
         } else if cmd == "memory" {
-            cmd_memory(args, cfg)
+            cmd_memory(args, config)
         } else if cmd == "doctor" {
-            cmd_doctor(cfg)
+            cmd_doctor(config)
         } else {
             std.sys.Stdio.eprintln("unknown command '$cmd'")
             print_usage()

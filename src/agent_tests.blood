@@ -310,9 +310,7 @@ test "agent_send rejects entire tool batch when any single call is invalid" {
 
 test "format_bash_outcome truncates oversized output on UTF-8 boundary" {
     let out = BashOutcome.Executed {
-        exit_code: .Some(0)
-        signal: .None
-        timed_out: false
+        exit: .Code(0)
         stdout: "0123456789abcdefghijklmnopqrstuvwxyz"
         stderr: ""
     }

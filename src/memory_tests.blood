@@ -11,16 +11,16 @@ test "Memory.Local reads soul.md, profile.md, and enforces remember/replace/forg
 
         provide { std.sys.Clock.Fixed, Store.Sqlite(move db_file), Memory.Local(data_dir.clone()) } {
             let policy = Policy {}
-            Memory.apply(.Remember { key: "editor", value: "zed" }, "cli", .None, policy.facts_bytes)?
+            Memory.apply(.Remember { key: "editor", value: "zed" }, .Cli, .None, policy.facts_bytes)?
 
             // Remember on existing key fails AlreadyExists.
             let dup = try {
-                Memory.apply(.Remember { key: "editor", value: "vim" }, "cli", .None, policy.facts_bytes)?
+                Memory.apply(.Remember { key: "editor", value: "vim" }, .Cli, .None, policy.facts_bytes)?
             }
             assert dup is .Err(.AlreadyExists { .. })
 
             // Replace updates the fact.
-            Memory.apply(.Replace { key: "editor", value: "helix" }, "cli", .None, policy.facts_bytes)?
+            Memory.apply(.Replace { key: "editor", value: "helix" }, .Cli, .None, policy.facts_bytes)?
 
             let snap = Memory.snapshot(policy)?
             assert snap.soul == .Some("Be direct and warm.")
@@ -34,10 +34,10 @@ test "Memory.Local reads soul.md, profile.md, and enforces remember/replace/forg
             assert inst.contains("- editor: helix")
 
             // Forget removes fact; forgetting again fails NotFound.
-            Memory.apply(.Forget { key: "editor" }, "cli", .None, policy.facts_bytes)?
+            Memory.apply(.Forget { key: "editor" }, .Cli, .None, policy.facts_bytes)?
             assert Memory.list()?.len() == 0
             let miss = try {
-                Memory.apply(.Forget { key: "editor" }, "cli", .None, policy.facts_bytes)?
+                Memory.apply(.Forget { key: "editor" }, .Cli, .None, policy.facts_bytes)?
             }
             assert miss is .Err(.NotFound { .. })
         }
@@ -59,7 +59,7 @@ test "Memory.Local rejects oversized soul.md and invalid keys" {
             assert snap_res is .Err(.BudgetExceeded { .. })
 
             let bad_key = try {
-                Memory.apply(.Remember { key: "-bad", value: "ok" }, "cli", .None, 8_192)?
+                Memory.apply(.Remember { key: "-bad", value: "ok" }, .Cli, .None, 8_192)?
             }
             assert bad_key is .Err(.InvalidKey { .. })
         }

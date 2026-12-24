@@ -60,7 +60,7 @@ pub fn validate_exchange(ex: Exchange) fails { ContextError } {
 }
 
 pub fn message_bytes(m: Message) -> u64 {
-    let n: u64 = 32 + m.payload.text.len()
+    let n = 32u64 + m.payload.text.len()
     for tc in m.payload.tool_calls {
         n += 32 + tc.call_id.len() + tc.name.len() + tc.args_json.len()
     }
@@ -74,7 +74,7 @@ pub fn message_bytes(m: Message) -> u64 {
 }
 
 pub fn exchange_bytes(ex: Exchange) -> u64 {
-    let n: u64 = 0
+    let n = 0u64
     for m in ex.messages {
         n += message_bytes(m)
     }
@@ -82,7 +82,7 @@ pub fn exchange_bytes(ex: Exchange) -> u64 {
 }
 
 pub fn tools_bytes(tools: Vec<ToolDef>) -> u64 {
-    let n: u64 = 0
+    let n = 0u64
     for t in tools {
         n += 32 + t.name.len() + t.description.len() + t.parameters_json.len()
     }
@@ -90,7 +90,7 @@ pub fn tools_bytes(tools: Vec<ToolDef>) -> u64 {
 }
 
 pub fn estimate_request_bytes(instructions: str, messages: Vec<Message>, tools: Vec<ToolDef>) -> u64 {
-    let total: u64 = 64 + instructions.len() + tools_bytes(tools)
+    let total = 64u64 + instructions.len() + tools_bytes(tools)
     for m in messages {
         total += message_bytes(m)
     }
@@ -120,9 +120,9 @@ pub fn assemble_context(
 
     let remaining = policy.context_bytes - base_bytes
     let kept_indices: Vec<u64> = []
-    let kept_count: u64 = 0
+    let kept_count = 0u64
 
-    let idx: u64 = completed.len()
+    let idx = completed.len()
     while idx > 0 && kept_count < policy.history_turns {
         idx -= 1
         let ex_sz = exchange_bytes(completed[idx])
@@ -137,7 +137,7 @@ pub fn assemble_context(
 
     // Re-emit kept exchanges in chronological order, followed by active_messages.
     let out: Vec<Message> = []
-    let k: u64 = kept_indices.len()
+    let k = kept_indices.len()
     while k > 0 {
         k -= 1
         let ex_i = kept_indices[k]

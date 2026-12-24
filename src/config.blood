@@ -35,7 +35,7 @@ pub struct Config {
 priv fn strip_trailing_slash(url: str) -> str {
     let trimmed = url.trim()
     if trimmed.ends_with("/") && trimmed.len() > 1 {
-        let end: u64 = trimmed.len() - 1
+        let end = trimmed.len() - 1
         let prefix: view str = trimmed[..end]
         prefix.to_owned()
     } else {
@@ -43,46 +43,47 @@ priv fn strip_trailing_slash(url: str) -> str {
     }
 }
 
-pub fn load_config() -> Config needs { std.sys.Env } fails { ConfigError } {
-    let data_dir = match std.sys.Env.var("POPPET_DATA_DIR") {
-        .Some(v) if !v.trim().is_empty() => v.trim()
-        _ => match std.sys.Env.var("HOME") {
-            .Some(home) if !home.trim().is_empty() => std.path.join(home.trim(), ".local/share/poppet-blood")
-            _ => ".poppet-blood"
+priv fn nonempty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
+    let data_dir = match nonempty_env("POPPET_DATA_DIR") {
+        .Some(v) => v
+        .None => match nonempty_env("HOME") {
+            .Some(home) => std.path.join(home, ".local/share/poppet-blood")
+            .None => ".poppet-blood"
         }
     }
 
-    let raw_url = match std.sys.Env.var("POPPET_BASE_URL") {
-        .Some(v) if !v.trim().is_empty() => v.trim()
-        _ => "https://api.openai.com/v1"
-    }
+    let raw_url = nonempty_env("POPPET_BASE_URL") ?? "https://api.openai.com/v1"
     let base_url = strip_trailing_slash(raw_url)
-    let allow_http = match std.sys.Env.var("POPPET_ALLOW_HTTP") {
-        .Some(v) => v.trim() == "1" || v.trim() == "true"
-        .None => false
+    let allow_http = if std.sys.Env.var("POPPET_ALLOW_HTTP") is .Some(v) {
+        let trimmed = v.trim()
+        trimmed == "1" || trimmed == "true"
+    } else {
+        false
     }
 
-    if !base_url.starts_with("https://") {
-        if !(allow_http && base_url.starts_with("http://")) {
-            fail ConfigError.InvalidBaseUrl {
-                url: base_url
-                reason: "base URL must use https:// (set POPPET_ALLOW_HTTP=1 for plain http://)"
-            }
+    if !base_url.starts_with("https://") && !(allow_http && base_url.starts_with("http://")) {
+        fail ConfigError.InvalidBaseUrl {
+            url: base_url
+            reason: "base URL must use https:// (set POPPET_ALLOW_HTTP=1 for plain http://)"
         }
     }
 
-    let api_key: Option<str> = match std.sys.Env.var("POPPET_API_KEY") {
-        .Some(v) if !v.trim().is_empty() => .Some(v.trim())
-        _ => match std.sys.Env.var("OPENAI_API_KEY") {
-            .Some(v) if !v.trim().is_empty() => .Some(v.trim())
-            _ => .None
-        }
+    let api_key = match nonempty_env("POPPET_API_KEY") {
+        .Some(v) => Option.Some(v)
+        .None => nonempty_env("OPENAI_API_KEY")
     }
 
-    let model = match std.sys.Env.var("POPPET_MODEL") {
-        .Some(v) if !v.trim().is_empty() => v.trim()
-        _ => "gpt-4.1-mini"
-    }
+    let model = nonempty_env("POPPET_MODEL") ?? "gpt-4.1-mini"
 
     Config {
         data_dir
@@ -94,23 +95,11 @@ pub fn load_config() -> Config needs { std.sys.Env } fails { ConfigError } {
     }
 }
 
-pub fn Config.db_path(c: Config) -> str {
-    std.path.join(c.data_dir, "poppet.sqlite")
+pub fn Config.db_path(config: Config) -> str {
+    std.path.join(config.data_dir, "poppet.sqlite")
 }
 
-pub fn Config.lock_path(c: Config) -> str {
-    std.path.join(c.data_dir, "owner.lock.sqlite")
-}
-
-pub fn Config.soul_path(c: Config) -> str {
-    std.path.join(c.data_dir, "soul.md")
-}
-
-pub fn Config.profile_path(c: Config) -> str {
-    std.path.join(c.data_dir, "profile.md")
-}
-
-pub fn Config.require_api_key(c: Config) -> str fails { ConfigError } {
-    let .Some(key) = c.api_key else { fail ConfigError.MissingApiKey }
+pub fn Config.require_api_key(config: Config) -> str fails { ConfigError } {
+    let .Some(key) = config.api_key else { fail ConfigError.MissingApiKey }
     key.clone()
 }

@@ -6,13 +6,19 @@ pub enum ToolError {
     Process { message: str }
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum BashExit {
+    Code(u8)
+    Signal(u8)
+    TimedOut
+    Unknown
+}
+
 @derive(std.Eq, std.Show)
 pub enum BashOutcome {
     Denied
     Executed {
-        exit_code: Option<i64>
-        signal: Option<u8>
-        timed_out: bool
+        exit: BashExit
         stdout: str
         stderr: str
     }
@@ -27,6 +33,12 @@ pub service BashRunner {
 pub enum ParsedToolCall {
     Memory { action: MemoryAction }
     Bash { command: str }
+}
+
+priv enum JsonValueField {
+    Missing
+    Null
+    Text(str)
 }
 
 pub fn builtin_tool_defs(allow_memory: bool) -> Vec<ToolDef> {
@@ -46,35 +58,24 @@ pub fn builtin_tool_defs(allow_memory: bool) -> Vec<ToolDef> {
     out
 }
 
-priv fn contains_name(names: Vec<str>, target: str) -> bool {
-    for n in names {
-        if n == target { return true }
-    }
-    false
-}
-
 priv fn parse_memory_args(args_json: str) -> Result<ParsedToolCall, str> {
     let res: Result<ParsedToolCall, std.json.Bad> = try {
-        let cur = std.json.Cursor.new(args_json)
-        let iter = cur
-        let action_opt: Option<str> = .None
-        let key_opt: Option<str> = .None
-        let val_opt: Option<str> = .None
-        let val_is_null = false
-        let has_val_field = false
+        let iter = std.json.Cursor.new(args_json)
+        let action: Option<str> = .None
+        let key: Option<str> = .None
+        let value: JsonValueField = .Missing
         let extra_key: Option<str> = .None
 
         while iter.next_field()? is .Some(f) {
             if f.key_eq("action") {
-                action_opt = .Some(f.value.as_str()?)
+                action = .Some(f.value.as_str()?)
             } else if f.key_eq("key") {
-                key_opt = .Some(f.value.as_str()?)
+                key = .Some(f.value.as_str()?)
             } else if f.key_eq("value") {
-                has_val_field = true
-                if f.value.kind()? is std.json.Kind.Null {
-                    val_is_null = true
+                value = if f.value.kind()? is std.json.Kind.Null {
+                    .Null
                 } else {
-                    val_opt = .Some(f.value.as_str()?)
+                    .Text(f.value.as_str()?)
                 }
             } else {
                 extra_key = .Some(f.key_str()?)
@@ -84,30 +85,30 @@ priv fn parse_memory_args(args_json: str) -> Result<ParsedToolCall, str> {
         if extra_key is .Some(k) {
             return .Err("unexpected property '$k' in memory arguments")
         }
-        let .Some(action) = action_opt else {
+        let .Some(act) = action else {
             return .Err("missing required field 'action'")
         }
-        let .Some(key) = key_opt else {
+        let .Some(fact_key) = key else {
             return .Err("missing required field 'key'")
         }
 
-        if action == "remember" {
-            let .Some(value) = val_opt else {
+        if act == "remember" {
+            let .Text(v) = value else {
                 return .Err("remember requires a non-null string 'value'")
             }
-            .Memory { action: .Remember { key, value } }
-        } else if action == "replace" {
-            let .Some(value) = val_opt else {
+            .Memory { action: .Remember { key: fact_key, value: v } }
+        } else if act == "replace" {
+            let .Text(v) = value else {
                 return .Err("replace requires a non-null string 'value'")
             }
-            .Memory { action: .Replace { key, value } }
-        } else if action == "forget" {
-            if has_val_field && !val_is_null {
+            .Memory { action: .Replace { key: fact_key, value: v } }
+        } else if act == "forget" {
+            if value is .Text(_) {
                 return .Err("forget requires 'value' to be null or omitted")
             }
-            .Memory { action: .Forget { key } }
+            .Memory { action: .Forget { key: fact_key } }
         } else {
-            return .Err("unknown memory action '$action'")
+            return .Err("unknown memory action '$act'")
         }
     }
     match move res {
@@ -118,14 +119,13 @@ priv fn parse_memory_args(args_json: str) -> Result<ParsedToolCall, str> {
 
 priv fn parse_bash_args(args_json: str) -> Result<ParsedToolCall, str> {
     let res: Result<ParsedToolCall, std.json.Bad> = try {
-        let cur = std.json.Cursor.new(args_json)
-        let iter = cur
-        let cmd_opt: Option<str> = .None
+        let iter = std.json.Cursor.new(args_json)
+        let command: Option<str> = .None
         let extra_key: Option<str> = .None
 
         while iter.next_field()? is .Some(f) {
             if f.key_eq("command") {
-                cmd_opt = .Some(f.value.as_str()?)
+                command = .Some(f.value.as_str()?)
             } else {
                 extra_key = .Some(f.key_str()?)
             }
@@ -133,16 +133,16 @@ priv fn parse_bash_args(args_json: str) -> Result<ParsedToolCall, str> {
         if extra_key is .Some(k) {
             return .Err("unexpected property '$k' in bash arguments")
         }
-        let .Some(command) = cmd_opt else {
+        let .Some(cmd) = command else {
             return .Err("missing required field 'command'")
         }
-        if command.trim().is_empty() {
+        if cmd.trim().is_empty() {
             return .Err("bash command must not be empty")
         }
-        if has_nul(command) {
+        if has_nul(cmd) {
             return .Err("bash command must not contain NUL bytes")
         }
-        .Bash { command }
+        .Bash { command: cmd }
     }
     match move res {
         .Ok(parsed) => .Ok(parsed)
@@ -151,7 +151,7 @@ priv fn parse_bash_args(args_json: str) -> Result<ParsedToolCall, str> {
 }
 
 pub fn validate_tool_call(call: ToolCallRequest, allowed_names: Vec<str>) -> Result<ParsedToolCall, str> {
-    if !contains_name(allowed_names, call.name) {
+    if !allowed_names.contains(call.name) {
         return .Err("tool '${call.name}' is not allowed in this run")
     }
     if call.name == "memory" {
@@ -166,20 +166,21 @@ pub fn validate_tool_call(call: ToolCallRequest, allowed_names: Vec<str>) -> Res
 pub fn format_bash_outcome(outcome: BashOutcome, max_bytes: u64) -> (str, bool) {
     match outcome {
         .Denied => ("Bash command denied by owner.", true)
-        .Executed { exit_code, signal, timed_out, stdout, stderr } => {
+        .Executed { exit, stdout, stderr } => {
             let out = std.bytes.Bytes.new()
-            if timed_out {
-                out.push_str("status: timed_out\n")
-            } else if exit_code is .Some(code) {
-                out.push_str("exit_code: ")
-                out.push_i64(code)
-                out.push_byte('\n')
-            } else if signal is .Some(sig) {
-                out.push_str("signal: ")
-                out.push_u64(sig.to_u64())
-                out.push_byte('\n')
-            } else {
-                out.push_str("status: unknown\n")
+            match exit {
+                .TimedOut => out.push_str("status: timed_out\n")
+                .Code(code) => {
+                    out.push_str("exit_code: ")
+                    out.push_u64(code.to_u64())
+                    out.push_byte('\n')
+                }
+                .Signal(sig) => {
+                    out.push_str("signal: ")
+                    out.push_u64(sig.to_u64())
+                    out.push_byte('\n')
+                }
+                .Unknown => out.push_str("status: unknown\n")
             }
             if !stdout.is_empty() {
                 out.push_str("stdout:\n")
@@ -193,10 +194,7 @@ pub fn format_bash_outcome(outcome: BashOutcome, max_bytes: u64) -> (str, bool) 
             }
             let full = out.to_str() ?? ""
             let (bounded, truncated) = truncate_utf8(full, max_bytes)
-            let is_err = timed_out || match exit_code {
-                .Some(0) => false
-                _ => true
-            }
+            let is_err = !(exit is .Code(0))
             if truncated {
                 ("$bounded\n[output truncated to $max_bytes bytes]", is_err)
             } else {
@@ -290,9 +288,7 @@ pub layer BashRunner.Live: BashRunner needs { std.sys.Stdio, std.sys.Env, std.sy
         } catch {
             std.sys.IoError { kind, .. } if kind is std.sys.IoKind.TimedOut => {
                 return BashOutcome.Executed {
-                    exit_code: .None
-                    signal: .None
-                    timed_out: true
+                    exit: .TimedOut
                     stdout: ""
                     stderr: ""
                 }
@@ -300,19 +296,18 @@ pub layer BashRunner.Live: BashRunner needs { std.sys.Stdio, std.sys.Env, std.sy
             e => fail ToolError.Process { message: "failed to run bash command: $e" }
         }
 
-        let exit_code: Option<i64> = match out.status {
-            .Code { code } => .Some(code.to_i64())
-            _ => .None
-        }
-        let signal: Option<u8> = match out.status {
-            .Signal { number } => .Some(number)
-            _ => .None
+        let exit: BashExit = if out.timed_out {
+            .TimedOut
+        } else {
+            match out.status {
+                .Code { code } => .Code(code)
+                .Signal { number } => .Signal(number)
+                .Unknown => .Unknown
+            }
         }
 
         BashOutcome.Executed {
-            exit_code
-            signal
-            timed_out: out.timed_out
+            exit
             stdout: out.stdout
             stderr: out.stderr
         }
@@ -322,9 +317,7 @@ pub layer BashRunner.Live: BashRunner needs { std.sys.Stdio, std.sys.Env, std.sy
 pub struct FakeBashState {
     pub approve_all: bool = true
     pub next_outcome: BashOutcome = BashOutcome.Executed {
-        exit_code: .Some(0)
-        signal: .None
-        timed_out: false
+        exit: .Code(0)
         stdout: "ok\n"
         stderr: ""
     }
@@ -333,10 +326,8 @@ pub struct FakeBashState {
 
 pub layer BashRunner.Fake(state: Shared<Mutex<FakeBashState>>): BashRunner {
     fn approve(command: str) -> bool fails { ToolError } {
-        Shared.with_mutex(state) { mut st =>
-            let _ = command
-            st.approve_all
-        }
+        let _ = command
+        Shared.with_mutex(state) { mut st => st.approve_all }
     }
 
     fn execute(command: str, timeout_s: u64) -> BashOutcome fails { ToolError } {

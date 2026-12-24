@@ -85,10 +85,10 @@ test "Store.Sqlite append-only fact revisions support remember, replace, and for
         let db_file = tmp.join("poppet.sqlite")?
 
         provide { std.sys.Clock.Fixed, Store.Sqlite(move db_file) } {
-            Store.append_fact_revision("city", .Some("London"), "cli", .None)?
-            Store.append_fact_revision("editor", .Some("zed"), "cli", .None)?
-            Store.append_fact_revision("city", .Some("Edinburgh"), "cli", .None)?
-            Store.append_fact_revision("editor", .None, "cli", .None)?
+            Store.append_fact_revision("city", .Some("London"), .Cli, .None)?
+            Store.append_fact_revision("editor", .Some("zed"), .Cli, .None)?
+            Store.append_fact_revision("city", .Some("Edinburgh"), .Cli, .None)?
+            Store.append_fact_revision("editor", .None, .Cli, .None)?
 
             let facts = Store.list_facts()?
             assert facts.len() == 1

@@ -19,7 +19,7 @@ pub fn RunStatus.as_str(s: RunStatus) -> str {
     }
 }
 
-pub fn RunStatus.parse(raw: str) -> Option<RunStatus> {
+pub fn RunStatus.from_str(raw: str) -> Option<RunStatus> {
     if raw == "pending" { return .Some(.Pending) }
     if raw == "running" { return .Some(.Running) }
     if raw == "completed" { return .Some(.Completed) }
@@ -49,7 +49,7 @@ pub fn ToolStatus.as_str(s: ToolStatus) -> str {
     }
 }
 
-pub fn ToolStatus.parse(raw: str) -> Option<ToolStatus> {
+pub fn ToolStatus.from_str(raw: str) -> Option<ToolStatus> {
     if raw == "pending" { return .Some(.Pending) }
     if raw == "running" { return .Some(.Running) }
     if raw == "completed" { return .Some(.Completed) }
@@ -74,11 +74,24 @@ pub fn MessageRole.as_str(r: MessageRole) -> str {
     }
 }
 
-pub fn MessageRole.parse(raw: str) -> Option<MessageRole> {
+pub fn MessageRole.from_str(raw: str) -> Option<MessageRole> {
     if raw == "user" { return .Some(.User) }
     if raw == "assistant" { return .Some(.Assistant) }
     if raw == "tool" { return .Some(.Tool) }
     .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MemoryOrigin {
+    Cli
+    Turn
+}
+
+pub fn MemoryOrigin.as_str(origin: MemoryOrigin) -> str {
+    match origin {
+        .Cli => "cli"
+        .Turn => "turn"
+    }
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -134,6 +147,18 @@ pub struct ToolCallRecord {
     pub args_json: str
     pub status: ToolStatus
     pub result_json: Option<str>
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolCallCompletion {
+    pub tool_record_id: str
+    pub session_id: str
+    pub run_id: str
+    pub call_id: str
+    pub tool_name: str
+    pub status: ToolStatus
+    pub result_text: str
+    pub is_error: bool
 }
 
 @derive(std.Eq, std.Show)
@@ -215,8 +240,8 @@ pub fn generate_id(prefix: str) -> str needs { std.sys.Random } {
     out.push_str(prefix)
     out.push_byte('_')
     for b in raw {
-        out.push_byte(hex_nibble(b >> 4u8))
-        out.push_byte(hex_nibble(b & 0x0fu8))
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 0x0f))
     }
     out.to_str() ?? "${prefix}_000000000000000000000000"
 }
@@ -233,8 +258,9 @@ pub fn truncate_utf8(s: str, max_bytes: u64) -> (str, bool) {
 pub fn has_nul(s: str) -> bool {
     for i in 0..s.len() {
         if s.byte(i) == 0 {
-            return true
+            break true
         }
+    } else {
+        false
     }
-    false
 }
