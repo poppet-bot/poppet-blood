@@ -59,11 +59,11 @@ test "assemble_context trims at whole exchange boundaries and fails when active 
     let active: Vec<Message> = [user_msg("newest question")]
 
     // Enough room for active + ex2, not ex1.
-    let base = estimate_request_bytes("sys", active.clone(), [])
-    let ex2_sz = exchange_bytes(ex2.clone())
+    let base = estimate_request_bytes("sys", active, [])
+    let ex2_sz = exchange_bytes(ex2)
     let policy = Policy { context_bytes: base + ex2_sz }
 
-    let out = assemble_context("sys", [ex1, ex2], active.clone(), [], policy)?
+    let out = assemble_context("sys", [ex1, ex2], active, [], policy)?
     assert out.len() == 5
     assert out[0].payload.text == "second question"
     assert out[4].payload.text == "newest question"
